@@ -19,7 +19,10 @@ use gpui::{
 
 use crate::avatar_cache;
 use crate::file_icons;
-use crate::repo::{Detail, DiffCell, DiffRow, FlatRow, Loadable, MainTab, RefKind, RepoView};
+use crate::repo::{
+    Detail, DiffCell, DiffRow, FINDER_RESULTS, FlatRow, Loadable, MainTab, RefKind, RepoView,
+};
+use crate::scrollbar;
 use crate::settings_global::{SettingsGlobal, update_settings};
 use crate::theme::{Theme, hex_to_hsla, mono_font};
 use crate::ui;
@@ -40,6 +43,25 @@ fn kind_color(kind: ChangeKind, t: &Theme) -> Hsla {
         ChangeKind::Deleted => t.danger,
         ChangeKind::Renamed | ChangeKind::Copied => t.accent,
         ChangeKind::Modified | ChangeKind::TypeChanged => t.warning,
+    }
+}
+
+/// Below this window width the repository header drops button labels and secondary info, and
+/// the side panels get narrower, so every control stays reachable at the 900px minimum size.
+const NARROW_WINDOW: f32 = 1200.;
+
+fn is_narrow(window: &Window) -> bool {
+    window.viewport_size().width < px(NARROW_WINDOW)
+}
+
+/// `1234` → `1.2k`, `54321` → `54.3k`, `1200000` → `1.2M` (GitHub-style counters).
+fn compact_count(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        // Tier bounds leave no value that would round up to "1000.0k" / "1000.0M".
+        1_000..=999_949 => format!("{:.1}k", n as f64 / 1_000.).replace(".0k", "k"),
+        999_950..=999_949_999 => format!("{:.1}M", n as f64 / 1_000_000.).replace(".0M", "M"),
+        _ => format!("{:.1}B", n as f64 / 1_000_000_000.).replace(".0B", "B"),
     }
 }
 
@@ -237,6 +259,69 @@ impl RepoView {
         rows
     }
 
+    /// Detail panel content for a pull request / issue that is not in the loaded list (deep link
+    /// to an old item, or a filter that excludes it): say why, offer the browser.
+    fn missing_item(&self, pull: bool, number: u64, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let (loading, noun, url) = if pull {
+            (
+                self.pulls.loading,
+                if self.is_gitlab() {
+                    "Merge request"
+                } else {
+                    "Pull request"
+                },
+                self.repo.pull_url(number),
+            )
+        } else {
+            (self.issues.loading, "Issue", self.repo.issue_url(number))
+        };
+        let message = if loading {
+            format!("Loading #{number}…")
+        } else {
+            format!(
+                "#{number} is not in the loaded list. It may be older than the pages loaded so far, \
+                 or hidden by the current filter."
+            )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(14.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(t.text_secondary)
+                    .child(message),
+            )
+            .when(!loading, |d| {
+                d.child(div().flex().child(self.open_in_browser_button(
+                    if pull {
+                        "missing-pull-browser"
+                    } else {
+                        "missing-issue-browser"
+                    },
+                    "Open in browser",
+                    if pull {
+                        "Open this item in the browser"
+                    } else {
+                        "Open this issue in the browser"
+                    },
+                    url,
+                    t,
+                    cx,
+                )))
+            })
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_disabled)
+                    .child(format!("{noun} #{number}")),
+            )
+            .into_any_element()
+    }
+
     fn open_in_browser_button(
         &self,
         id: &'static str,
@@ -256,7 +341,8 @@ impl RepoView {
 
     // ---- header ----------------------------------------------------------------------------
 
-    fn render_header(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+    fn render_header(&self, t: &Theme, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let compact = is_narrow(window);
         let info = self.info.ready();
         let (stars, forks) = info.map(|i| (i.stars, i.forks)).unwrap_or((0, 0));
         let rate = self.provider.rate_limit();
@@ -341,6 +427,8 @@ impl RepoView {
             .when(info.is_some(), |d| {
                 d.child(
                     div()
+                        .id("hdr-stats")
+                        .tooltip(ui::tooltip(format!("{stars} stars · {forks} forks")))
                         .flex()
                         .flex_none()
                         .items_center()
@@ -354,7 +442,7 @@ impl RepoView {
                                 .items_center()
                                 .gap(px(3.))
                                 .child(file_icons::ui_icon("star_filled", 11., t.warning))
-                                .child(format!("{stars}")),
+                                .child(compact_count(stars)),
                         )
                         .child(
                             div()
@@ -362,11 +450,12 @@ impl RepoView {
                                 .items_center()
                                 .gap(px(3.))
                                 .child(file_icons::ui_icon("git_branch", 11., t.text_secondary))
-                                .child(format!("{forks}")),
+                                .child(compact_count(forks)),
                         ),
                 )
             })
-            .when_some(rate, |d, r| {
+            // In compact mode the rate limit only shows when it matters (running out).
+            .when_some(rate.filter(|r| !compact || r.remaining < 10), |d, r| {
                 let low = r.remaining < 10;
                 d.child(
                     div()
@@ -427,7 +516,8 @@ impl RepoView {
                         12.,
                         t.text_secondary,
                     ))
-                    .child("Find")
+                    .when(compact, |d| d.w(px(28.)).px(px(0.)).gap(px(0.)))
+                    .when(!compact, |d| d.child("Find"))
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.open_finder(window, cx)
@@ -442,7 +532,8 @@ impl RepoView {
                         crate::theme::shortcut("R")
                     )))
                     .child(file_icons::ui_icon("rotate_cw", 12., t.text_secondary))
-                    .child("Refresh")
+                    .when(compact, |d| d.w(px(28.)).px(px(0.)).gap(px(0.)))
+                    .when(!compact, |d| d.child("Refresh"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                         this.refresh(cx);
                         this.show_toast("Refreshing repository…", false, cx);
@@ -452,7 +543,8 @@ impl RepoView {
                 ui::ghost_button("hdr-browser", "", t)
                     .gap(px(4.))
                     .tooltip(ui::tooltip("Open repository in browser"))
-                    .child("Browser")
+                    .when(compact, |d| d.w(px(28.)).px(px(0.)).gap(px(0.)))
+                    .when(!compact, |d| d.child("Browser"))
                     .child(file_icons::ui_icon("arrow_up_right", 11., t.text_secondary))
                     .on_click(cx.listener(move |_this, _: &ClickEvent, _window, cx| {
                         cx.open_url(&url);
@@ -478,13 +570,13 @@ impl RepoView {
 
     // ---- left panel --------------------------------------------------------------------------
 
-    fn render_left(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+    fn render_left(&self, t: &Theme, window: &Window, cx: &Context<Self>) -> AnyElement {
         let count = self.ref_rows(cx).len();
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(248.))
+            .w(px(if is_narrow(window) { 212. } else { 248. }))
             .h_full()
             .rounded(px(10.))
             .overflow_hidden()
@@ -503,11 +595,15 @@ impl RepoView {
             )
             .child(match &self.branches_state {
                 Loadable::Failed(message) => ui::empty_state(message.clone(), t).into_any_element(),
-                _ => uniform_list("refs", count, cx.processor(Self::render_ref_rows))
-                    .w_full()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .into_any_element(),
+                _ => scrollbar::frame(
+                    uniform_list("refs", count, cx.processor(Self::render_ref_rows))
+                        .track_scroll(&self.ref_scroll)
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(0.)),
+                    scrollbar::vertical("refs-scrollbar", &self.ref_scroll, t),
+                )
+                .into_any_element(),
             })
             .into_any_element()
     }
@@ -850,7 +946,7 @@ impl RepoView {
         } else {
             match self.tab {
                 MainTab::Graph => self.render_graph(t, window, cx),
-                MainTab::Files => self.render_files(t, cx),
+                MainTab::Files => self.render_files(t, window, cx),
                 MainTab::Pulls => self.render_pulls(t, cx),
                 MainTab::Issues => self.render_issues(t, cx),
             }
@@ -950,15 +1046,18 @@ impl RepoView {
         } else if self.visible.is_empty() {
             ui::empty_state("No commits match the filter.", t).into_any_element()
         } else {
-            uniform_list(
-                "commits",
-                self.visible.len(),
-                cx.processor(Self::render_commit_rows),
+            scrollbar::frame(
+                uniform_list(
+                    "commits",
+                    self.visible.len(),
+                    cx.processor(Self::render_commit_rows),
+                )
+                .track_scroll(&self.graph_scroll)
+                .w_full()
+                .flex_1()
+                .min_h(px(0.)),
+                scrollbar::vertical("commits-scrollbar", &self.graph_scroll, t),
             )
-            .track_scroll(&self.graph_scroll)
-            .w_full()
-            .flex_1()
-            .min_h(px(0.))
             .into_any_element()
         };
         div()
@@ -975,7 +1074,7 @@ impl RepoView {
     fn render_commit_rows(
         &mut self,
         range: Range<usize>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let t = *cx.global::<Theme>();
@@ -987,6 +1086,10 @@ impl RepoView {
             26.0
         };
         let is_github = !self.is_gitlab();
+        // Narrow windows: the summary is the column that matters, so drop the author name (the
+        // avatar stays) and show fewer ref chips rather than squeezing the message to nothing.
+        let narrow = is_narrow(window);
+        let max_chips = if narrow { 2 } else { 3 };
         range
             .filter_map(|ix| {
                 let commit_index = *self.visible.get(ix)?;
@@ -1002,7 +1105,7 @@ impl RepoView {
                 let avatar_img = avatar_cache::get_or_fetch(avatar_url.as_deref(), cx);
                 let mut chips: Vec<AnyElement> = Vec::new();
                 if let Some(labels) = labels {
-                    for label in labels.iter().take(3) {
+                    for label in labels.iter().take(max_chips) {
                         let (bg, fg) = match label.kind {
                             RefKind::Branch if label.is_default => (t.accent, t.text_on_accent),
                             RefKind::Branch => (t.lane_soft(row.color), t.text),
@@ -1012,10 +1115,10 @@ impl RepoView {
                             ui::chip_truncated(label.name.clone(), bg, fg, 120.).into_any_element(),
                         );
                     }
-                    if labels.len() > 3 {
+                    if labels.len() > max_chips {
                         chips.push(
                             ui::chip(
-                                format!("+{}", labels.len() - 3),
+                                format!("+{}", labels.len() - max_chips),
                                 t.panel_top,
                                 t.text_secondary,
                             )
@@ -1066,15 +1169,17 @@ impl RepoView {
                                 .child(commit.summary().to_string()),
                         )
                         .child(ui::user_avatar(avatar_img, initials, author_color, 20., &t))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(116.))
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(t.text_secondary)
-                                .child(author),
-                        )
+                        .when(!narrow, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(116.))
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_secondary)
+                                    .child(author),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -1102,12 +1207,12 @@ impl RepoView {
 
     // ---- files ---------------------------------------------------------------------------------
 
-    fn render_files(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+    fn render_files(&self, t: &Theme, window: &Window, cx: &Context<Self>) -> AnyElement {
         let tree = div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(240.))
+            .w(px(if is_narrow(window) { 200. } else { 240. }))
             .h_full()
             .overflow_hidden()
             .border_r_1()
@@ -1120,15 +1225,18 @@ impl RepoView {
                 Some(Loadable::Failed(message)) => {
                     ui::empty_state(message.clone(), t).into_any_element()
                 }
-                Some(Loadable::Ready(_)) => uniform_list(
-                    "tree",
-                    self.files.flat.len(),
-                    cx.processor(Self::render_tree_rows),
+                Some(Loadable::Ready(_)) => scrollbar::frame(
+                    uniform_list(
+                        "tree",
+                        self.files.flat.len(),
+                        cx.processor(Self::render_tree_rows),
+                    )
+                    .track_scroll(&self.files.tree_scroll)
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.)),
+                    scrollbar::vertical("tree-scrollbar", &self.files.tree_scroll, t),
                 )
-                .track_scroll(&self.files.tree_scroll)
-                .w_full()
-                .flex_1()
-                .min_h(px(0.))
                 .into_any_element(),
             });
         div()
@@ -1332,16 +1440,22 @@ impl RepoView {
                     )
                     .into_any_element()
                 } else {
-                    let list = uniform_list(
-                        "lines",
-                        file.lines.len(),
-                        cx.processor(Self::render_line_rows),
-                    )
-                    .track_scroll(&self.files.file_scroll)
-                    .with_width_from_item(Some(file.widest))
-                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                    .flex_1()
-                    .min_h(px(0.));
+                    let list = scrollbar::frame(
+                        uniform_list(
+                            "lines",
+                            file.lines.len(),
+                            cx.processor(Self::render_line_rows),
+                        )
+                        .track_scroll(&self.files.file_scroll)
+                        .with_width_from_item(Some(file.widest))
+                        .with_horizontal_sizing_behavior(
+                            ListHorizontalSizingBehavior::Unconstrained,
+                        )
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(0.)),
+                        scrollbar::both("lines-scrollbar", &self.files.file_scroll, t),
+                    );
                     div()
                         .flex()
                         .flex_col()
@@ -1381,35 +1495,49 @@ impl RepoView {
         let Loadable::Ready(file) = &self.files.file else {
             return Vec::new();
         };
+        // Rows are positioned at `scroll_offset.x` by `uniform_list`, so shifting the gutter back
+        // by the same amount pins the line numbers to the left edge while the code scrolls
+        // underneath (like Zed's editor gutter). The offset is already clamped for this frame.
+        let scroll_x = self.files.file_scroll.0.borrow().base_handle.offset().x;
+        let digits = file.lines.len().max(1).to_string().len().max(3) as f32;
+        let gutter_w = px((digits * size * 0.62 + 22.).round());
+        // Opaque, so code scrolling under the gutter never shows through.
+        let gutter_bg = t.app_bg.blend(t.panel_bg.opacity(0.55));
         range
             .filter_map(|ix| {
                 let spans = file.lines.get(ix)?;
                 Some(
                     div()
+                        .relative()
                         .flex()
                         .items_center()
                         .h(px(size + 6.))
+                        // Code starts after the gutter; trailing room keeps the end of the
+                        // longest line clear of the vertical scrollbar.
+                        .pl(gutter_w + px(12.))
+                        .pr(px(24.))
                         .font_family(mono_font())
                         .text_size(px(size))
                         .text_color(t.text_normal)
                         .whitespace_nowrap()
+                        .child(styled_line(spans))
                         .child(
                             div()
+                                .absolute()
+                                .top_0()
+                                .left(-scroll_x)
                                 .flex()
-                                .flex_none()
                                 .items_center()
                                 .justify_end()
                                 .h_full()
-                                .w(px(56.))
+                                .w(gutter_w)
                                 .pr(px(10.))
-                                .mr(px(10.))
-                                .bg(t.panel_bg.opacity(0.55))
+                                .bg(gutter_bg)
                                 .border_r_1()
                                 .border_color(t.border_subtle)
                                 .text_color(t.text_disabled)
                                 .child((ix + 1).to_string()),
                         )
-                        .child(styled_line(spans))
                         .into_any_element(),
                 )
             })
@@ -1502,12 +1630,21 @@ impl RepoView {
         } else if rows_len == 0 {
             ui::empty_state("No textual changes (mode or rename only).", t).into_any_element()
         } else {
-            uniform_list("diff-rows", rows_len, cx.processor(Self::render_diff_rows))
-                .track_scroll(&diff.scroll)
-                .w_full()
-                .flex_1()
-                .min_h(px(0.))
-                .into_any_element()
+            // Measure a code row (hunk headers are not sized to the code) so `uniform_list`
+            // knows how far it can scroll horizontally.
+            let rows = if split { &diff.split } else { &diff.unified };
+            let measure_ix = rows.iter().position(|row| row.header.is_none());
+            scrollbar::frame(
+                uniform_list("diff-rows", rows_len, cx.processor(Self::render_diff_rows))
+                    .track_scroll(&diff.scroll)
+                    .with_width_from_item(measure_ix)
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.)),
+                scrollbar::both("diff-scrollbar", &diff.scroll, t),
+            )
+            .into_any_element()
         };
         div()
             .flex()
@@ -1520,13 +1657,21 @@ impl RepoView {
             .into_any_element()
     }
 
-    fn diff_cell(&self, cell: Option<&DiffCell>, t: &Theme, ix: usize, side: usize) -> AnyElement {
+    fn diff_cell(
+        &self,
+        cell: Option<&DiffCell>,
+        min_width: Pixels,
+        t: &Theme,
+        ix: usize,
+        side: usize,
+    ) -> AnyElement {
         let base = div()
             .id((if side == 0 { "diff-l" } else { "diff-r" }, ix))
             .flex()
             .flex_1()
             .items_center()
-            .min_w(px(0.))
+            // Wide enough for the longest line, so long lines scroll instead of being cut.
+            .min_w(min_width)
             .h_full()
             .overflow_hidden();
         let Some(cell) = cell else {
@@ -1596,6 +1741,13 @@ impl RepoView {
             return Vec::new();
         };
         let rows: &Vec<DiffRow> = if split { &diff.split } else { &diff.unified };
+        // Cell width = number gutter (48) + sign (18) + the longest line in the mono font.
+        let text_system = cx.text_system().clone();
+        let advance = text_system
+            .ch_advance(text_system.resolve_font(&gpui::font(mono_font())), px(font))
+            .unwrap_or(px(font * 0.62));
+        let cell_w = px(48. + 18. + 24.) + advance * diff.widest_chars as f32;
+        let row_w = if split { cell_w * 2. + px(1.) } else { cell_w };
         range
             .filter_map(|ix| {
                 let row = rows.get(ix)?;
@@ -1626,13 +1778,15 @@ impl RepoView {
                     );
                 }
                 Some(if split {
-                    line.child(self.diff_cell(row.left.as_ref(), &t, ix, 0))
+                    line.min_w(row_w)
+                        .child(self.diff_cell(row.left.as_ref(), cell_w, &t, ix, 0))
                         .child(div().flex_none().w(px(1.)).h_full().bg(t.border))
-                        .child(self.diff_cell(row.right.as_ref(), &t, ix, 1))
+                        .child(self.diff_cell(row.right.as_ref(), cell_w, &t, ix, 1))
                         .into_any_element()
                 } else {
                     let cell = row.left.as_ref().or(row.right.as_ref());
-                    line.child(self.diff_cell(cell, &t, ix, 0))
+                    line.min_w(row_w)
+                        .child(self.diff_cell(cell, cell_w, &t, ix, 0))
                         .into_any_element()
                 })
             })
@@ -1742,14 +1896,18 @@ impl RepoView {
         } else if self.pulls.items.is_empty() {
             ui::empty_state(format!("No {} found.", noun.to_lowercase()), t).into_any_element()
         } else {
-            uniform_list(
-                "pulls",
-                self.pulls.items.len(),
-                cx.processor(Self::render_pull_rows),
+            scrollbar::frame(
+                uniform_list(
+                    "pulls",
+                    self.pulls.items.len(),
+                    cx.processor(Self::render_pull_rows),
+                )
+                .track_scroll(&self.pulls.scroll)
+                .w_full()
+                .flex_1()
+                .min_h(px(0.)),
+                scrollbar::vertical("pulls-scrollbar", &self.pulls.scroll, t),
             )
-            .w_full()
-            .flex_1()
-            .min_h(px(0.))
             .into_any_element()
         };
         div()
@@ -1766,12 +1924,14 @@ impl RepoView {
     fn render_pull_rows(
         &mut self,
         range: Range<usize>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let t = *cx.global::<Theme>();
         let now = util::now_epoch();
         let is_github = !self.is_gitlab();
+        // Narrow windows keep the title readable: branches and author name go (avatar stays).
+        let narrow = is_narrow(window);
         range
             .filter_map(|ix| {
                 let pr = self.pulls.items.get(ix)?;
@@ -1838,30 +1998,34 @@ impl RepoView {
                                 .text_color(t.text)
                                 .child(pr.title.clone()),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .max_w(px(190.))
-                                .truncate()
-                                .font_family(mono_font())
-                                .text_size(px(11.))
-                                .text_color(t.text_secondary)
-                                .child(format!(
-                                    "{} → {}",
-                                    util::truncate_chars(&pr.source_branch, 18),
-                                    util::truncate_chars(&pr.target_branch, 12)
-                                )),
-                        )
+                        .when(!narrow, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(190.))
+                                    .truncate()
+                                    .font_family(mono_font())
+                                    .text_size(px(11.))
+                                    .text_color(t.text_secondary)
+                                    .child(format!(
+                                        "{} → {}",
+                                        util::truncate_chars(&pr.source_branch, 18),
+                                        util::truncate_chars(&pr.target_branch, 12)
+                                    )),
+                            )
+                        })
                         .child(ui::user_avatar(avatar_img, initials, author_color, 18., &t))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(96.))
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(t.text_secondary)
-                                .child(author),
-                        )
+                        .when(!narrow, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(96.))
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_secondary)
+                                    .child(author),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -1910,14 +2074,18 @@ impl RepoView {
         } else if self.issues.items.is_empty() {
             ui::empty_state("No issues found.", t).into_any_element()
         } else {
-            uniform_list(
-                "issues",
-                self.issues.items.len(),
-                cx.processor(Self::render_issue_rows),
+            scrollbar::frame(
+                uniform_list(
+                    "issues",
+                    self.issues.items.len(),
+                    cx.processor(Self::render_issue_rows),
+                )
+                .track_scroll(&self.issues.scroll)
+                .w_full()
+                .flex_1()
+                .min_h(px(0.)),
+                scrollbar::vertical("issues-scrollbar", &self.issues.scroll, t),
             )
-            .w_full()
-            .flex_1()
-            .min_h(px(0.))
             .into_any_element()
         };
         div()
@@ -1934,10 +2102,11 @@ impl RepoView {
     fn render_issue_rows(
         &mut self,
         range: Range<usize>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let t = *cx.global::<Theme>();
+        let narrow = is_narrow(window);
         let now = util::now_epoch();
         let is_github = !self.is_gitlab();
         range
@@ -1978,6 +2147,7 @@ impl RepoView {
                         .active(move |s| s.bg(t.selected_row))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                             this.detail = Detail::Issue(number);
+                            this.detail_scroll.set_offset(Point::default());
                             this.right_panel_open = true;
                             cx.notify();
                         }))
@@ -2004,15 +2174,17 @@ impl RepoView {
                                 .child(issue.title.clone()),
                         )
                         .child(ui::user_avatar(avatar_img, initials, author_color, 18., &t))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(96.))
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(t.text_secondary)
-                                .child(author),
-                        )
+                        .when(!narrow, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(96.))
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_secondary)
+                                    .child(author),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -2043,17 +2215,29 @@ impl RepoView {
             Detail::Issue(number) => self.detail_issue(*number, t, cx),
         };
         div()
-            .id("detail-scroll")
+            .relative()
             .flex_none()
             .w(width)
             .h_full()
             .rounded(px(10.))
-            .overflow_y_scroll()
+            .overflow_hidden()
             .bg(t.panel_bg)
             .border_1()
             .border_color(t.border)
             .shadow_xs()
-            .child(content)
+            .child(
+                div()
+                    .id("detail-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.detail_scroll)
+                    .child(content),
+            )
+            .child(scrollbar::vertical(
+                "detail-scrollbar",
+                &self.detail_scroll,
+                t,
+            ))
             .into_any_element()
     }
 
@@ -2176,7 +2360,7 @@ impl RepoView {
                                     .items_center()
                                     .gap(px(4.))
                                     .child(file_icons::ui_icon("star_filled", 12., t.warning))
-                                    .child(format!("{}", info.stars)),
+                                    .child(compact_count(info.stars)),
                             )
                             .child(
                                 div()
@@ -2188,9 +2372,9 @@ impl RepoView {
                                         12.,
                                         t.text_secondary,
                                     ))
-                                    .child(format!("{}", info.forks)),
+                                    .child(compact_count(info.forks)),
                             )
-                            .child(format!("{} open issues", info.open_issues)),
+                            .child(format!("{} open issues", compact_count(info.open_issues))),
                     )
                     .when_some(info.updated_at, |d, ts| {
                         d.child(
@@ -2247,6 +2431,10 @@ impl RepoView {
             let active = active_diff_path == Some(change.path.as_str());
             let hover = t.hover_row;
             let selected = t.selected_row;
+            // Name first, directory dimmed after it: truncating the full path at the end would
+            // hide exactly the file name in a 300px panel.
+            let name = change.path.rsplit('/').next().unwrap_or(&change.path);
+            let dir = change.path[..change.path.len() - name.len()].trim_end_matches('/');
             list = list.child(
                 div()
                     .id(("change", ix))
@@ -2288,12 +2476,32 @@ impl RepoView {
                     .child(file_icons::file_icon(&change.path, 14., t))
                     .child(
                         div()
+                            .flex()
                             .flex_1()
                             .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(if active { t.text } else { t.text_normal })
-                            .child(change.path.clone()),
+                            .items_baseline()
+                            .gap(px(6.))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(180.))
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(if active { t.text } else { t.text_normal })
+                                    .child(name.to_string()),
+                            )
+                            .when(!dir.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(t.text_disabled)
+                                        .child(dir.to_string()),
+                                )
+                            }),
                     )
                     .child(if change.binary {
                         div()
@@ -2561,7 +2769,7 @@ impl RepoView {
             .overflow_hidden();
         let Some(pr) = self.pulls.items.iter().find(|p| p.number == number) else {
             return shell
-                .child(ui::empty_state("Select an item.", t))
+                .child(self.missing_item(true, number, t, cx))
                 .into_any_element();
         };
         let url = self.repo.pull_url(number);
@@ -2682,7 +2890,7 @@ impl RepoView {
             .overflow_hidden();
         let Some(issue) = self.issues.items.iter().find(|i| i.number == number) else {
             return shell
-                .child(ui::empty_state("Select an item.", t))
+                .child(self.missing_item(false, number, t, cx))
                 .into_any_element();
         };
         let url = self.repo.issue_url(number);
@@ -2743,8 +2951,17 @@ impl RepoView {
     // ---- quick finder overlay ----------------------------------------------------------------------------
 
     fn render_finder(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
-        let results = self.finder_results(cx, 24);
-        let mut rows_col = div().flex().flex_col().w_full();
+        let results = self.finder_results(cx, FINDER_RESULTS);
+        // Rows are direct children of the scrolled list so `ScrollHandle::scroll_to_item`
+        // (keyboard navigation) can find them.
+        let mut rows_col = div()
+            .id("finder-list")
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .track_scroll(&self.finder_scroll);
         if results.is_empty() && !matches!(self.tree, Loadable::Loading) {
             rows_col = rows_col.child(
                 div()
@@ -2826,11 +3043,14 @@ impl RepoView {
             );
         }
         let list = div()
-            .id("finder-list")
+            .relative()
             .w_full()
-            .max_h(px(340.))
-            .overflow_y_scroll()
-            .child(rows_col);
+            .child(rows_col)
+            .child(scrollbar::vertical(
+                "finder-scrollbar",
+                &self.finder_scroll,
+                t,
+            ));
         let status = match &self.tree {
             Loadable::Loading => Some("Indexing files…".to_string()),
             Loadable::Failed(message) => Some(message.clone()),
@@ -2954,7 +3174,9 @@ impl Render for RepoView {
             .min_h(px(0.))
             .gap(px(8.))
             .overflow_hidden()
-            .when(self.left_panel_open, |d| d.child(self.render_left(&t, cx)))
+            .when(self.left_panel_open, |d| {
+                d.child(self.render_left(&t, window, cx))
+            })
             .child(self.render_center(&t, window, cx))
             .when(self.right_panel_open, |d| {
                 d.child(self.render_right(&t, window, cx))
@@ -2998,7 +3220,7 @@ impl Render for RepoView {
             .gap(px(8.))
             .text_color(t.text_normal)
             .text_size(px(13.))
-            .child(self.render_header(&t, cx))
+            .child(self.render_header(&t, window, cx))
             .when_some(banner, |d, message| {
                 d.child(
                     div()
@@ -3033,5 +3255,23 @@ impl Render for RepoView {
                         ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_count;
+
+    #[test]
+    fn compact_counts_read_like_github() {
+        assert_eq!(compact_count(0), "0");
+        assert_eq!(compact_count(999), "999");
+        assert_eq!(compact_count(1_000), "1k");
+        assert_eq!(compact_count(1_234), "1.2k");
+        assert_eq!(compact_count(54_321), "54.3k");
+        assert_eq!(compact_count(999_949), "999.9k");
+        assert_eq!(compact_count(999_950), "1M");
+        assert_eq!(compact_count(1_260_000), "1.3M");
+        assert_eq!(compact_count(2_000_000_000), "2B");
     }
 }

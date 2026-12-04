@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-app"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atlas-core",
  "gpui",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ed25519-dalek",
  "image",
@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-tools"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "atlas-core",
  "ed25519-dalek",
