@@ -1,58 +1,83 @@
-"""Draws the app icon (a commit graph on a dark rounded square) as a PNG using only the stdlib.
-usage: make_icon.py <out.png> <size>"""
-import math
+"""Builds Repo Atlas app icons (macOS .icns/.png and Windows .ico) from packaging/icon*.svg.
+
+Usage:
+  make_icon.py --all                # regenerates packaging/macos/AppIcon.icns, AppIcon512.png and packaging/windows/AppIcon.ico
+  make_icon.py <out.png> <size>     # renders packaging/icon.svg at <size>x<size> PNG
+"""
+import os
+import shutil
 import struct
+import subprocess
 import sys
-import zlib
+import tempfile
 
-out, size = sys.argv[1], int(sys.argv[2])
-S = size
-BG = (28, 30, 35)
-LANES = [(21, 160, 191), (6, 105, 247), (142, 0, 194), (46, 206, 157)]
-
-
-def dist_seg(px, py, ax, ay, bx, by):
-    dx, dy = bx - ax, by - ay
-    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
-    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAC_SVG = os.path.join(ROOT, "packaging", "icon.svg")
+WIN_SVG = os.path.join(ROOT, "packaging", "icon-windows.svg")
 
 
-# nodes (x, y, lane) in unit coordinates and edges between them
-nodes = [(0.30, 0.22, 0), (0.30, 0.50, 0), (0.30, 0.78, 0), (0.70, 0.36, 1), (0.70, 0.64, 3)]
-edges = [(0, 1, 0), (1, 2, 0), (1, 3, 1), (3, 4, 1), (4, 2, 3)]
-radius_node, width = 0.075 * S, 0.035 * S
-corner = 0.22 * S
-rows = []
-for y in range(S):
-    row = bytearray([0])
-    for x in range(S):
-        # rounded square mask
-        cx, cy = min(max(x, corner), S - corner), min(max(y, corner), S - corner)
-        inside = math.hypot(x - cx, y - cy) <= corner
-        if not inside:
-            row += bytes((0, 0, 0, 0))
-            continue
-        colour = BG
-        for a, b, lane in edges:
-            ax, ay, _ = nodes[a]
-            bx, by, _ = nodes[b]
-            if dist_seg(x, y, ax * S, ay * S, bx * S, by * S) <= width:
-                colour = LANES[lane]
-        for nx, ny, lane in nodes:
-            d = math.hypot(x - nx * S, y - ny * S)
-            if d <= radius_node:
-                colour = LANES[lane] if d > radius_node * 0.45 else BG
-        row += bytes((*colour, 255))
-    rows.append(bytes(row))
+def rasterize(svg_path: str, out_png: str, size: int) -> None:
+    subprocess.run(
+        ["rsvg-convert", "-w", str(size), "-h", str(size), svg_path, "-o", out_png],
+        check=True,
+    )
 
 
-def chunk(kind, data):
-    body = kind + data
-    return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+def build_all() -> None:
+    mac_dir = os.path.join(ROOT, "packaging", "macos")
+    win_dir = os.path.join(ROOT, "packaging", "windows")
+    os.makedirs(mac_dir, exist_ok=True)
+    os.makedirs(win_dir, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        iconset = os.path.join(tmp, "AppIcon.iconset")
+        os.makedirs(iconset)
+        slots = [
+            ("icon_16x16.png", 16),
+            ("icon_16x16@2x.png", 32),
+            ("icon_32x32.png", 32),
+            ("icon_32x32@2x.png", 64),
+            ("icon_128x128.png", 128),
+            ("icon_128x128@2x.png", 256),
+            ("icon_256x256.png", 256),
+            ("icon_256x256@2x.png", 512),
+            ("icon_512x512.png", 512),
+            ("icon_512x512@2x.png", 1024),
+        ]
+        for filename, size in slots:
+            rasterize(MAC_SVG, os.path.join(iconset, filename), size)
+        subprocess.run(
+            ["iconutil", "-c", "icns", iconset, "-o", os.path.join(mac_dir, "AppIcon.icns")],
+            check=True,
+        )
+        shutil.copyfile(os.path.join(iconset, "icon_512x512.png"), os.path.join(mac_dir, "AppIcon512.png"))
+
+        win_sizes = [16, 24, 32, 48, 64, 128, 256]
+        pngs = []
+        for size in win_sizes:
+            p = os.path.join(tmp, f"win_{size}.png")
+            rasterize(WIN_SVG, p, size)
+            with open(p, "rb") as f:
+                pngs.append(f.read())
+
+        header = struct.pack("<HHH", 0, 1, len(win_sizes))
+        offset = 6 + 16 * len(win_sizes)
+        entries = bytearray()
+        for size, data in zip(win_sizes, pngs):
+            dim = 0 if size == 256 else size
+            entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset)
+            offset += len(data)
+        with open(os.path.join(win_dir, "AppIcon.ico"), "wb") as f:
+            f.write(header)
+            f.write(entries)
+            for data in pngs:
+                f.write(data)
 
 
-png = b"\x89PNG\r\n\x1a\n"
-png += chunk(b"IHDR", struct.pack(">IIBBBBB", S, S, 8, 6, 0, 0, 0))
-png += chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
-png += chunk(b"IEND", b"")
-open(out, "wb").write(png)
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--all":
+        build_all()
+    elif len(sys.argv) == 3:
+        rasterize(MAC_SVG, sys.argv[1], int(sys.argv[2]))
+    else:
+        sys.exit("usage: make_icon.py --all | make_icon.py <out.png> <size>")

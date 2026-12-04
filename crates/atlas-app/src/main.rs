@@ -6,6 +6,7 @@
 )]
 
 mod app;
+mod platform_icon;
 mod repo;
 mod repo_view;
 mod settings_global;
@@ -45,6 +46,7 @@ fn main() {
     }
 
     application.run(move |cx: &mut App| {
+        platform_icon::init();
         cx.set_global(SettingsGlobal(settings));
         app::apply_theme(cx);
         text_input::bind_keys(cx);
