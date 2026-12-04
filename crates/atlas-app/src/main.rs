@@ -6,6 +6,9 @@
 )]
 
 mod app;
+mod ascii_birds;
+mod avatar_cache;
+mod file_icons;
 mod platform_icon;
 mod repo;
 mod repo_view;
@@ -15,13 +18,18 @@ mod text_input;
 mod theme;
 mod ui;
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use atlas_core::http::Http;
 use atlas_core::settings::Settings;
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions, point,
+    prelude::*, px, size,
+};
 
 use crate::app::{APP_NAME, AtlasApp, Quit};
+use crate::avatar_cache::AvatarCache;
 use crate::settings_global::SettingsGlobal;
 
 fn main() {
@@ -34,7 +42,7 @@ fn main() {
         let _ = sender.send(argument);
     }
 
-    let application = gpui_platform::application();
+    let application = gpui_platform::application().with_assets(file_icons::AtlasAssets);
     {
         // `repo-atlas://open?url=…` links delivered by the OS while the app runs.
         let sender = sender.clone();
@@ -47,6 +55,8 @@ fn main() {
 
     application.run(move |cx: &mut App| {
         platform_icon::init();
+        let http = Arc::new(Http::new(concat!("repo-atlas/", env!("CARGO_PKG_VERSION"))));
+        cx.set_global(AvatarCache::new(Arc::clone(&http)));
         cx.set_global(SettingsGlobal(settings));
         app::apply_theme(cx);
         text_input::bind_keys(cx);
@@ -60,19 +70,29 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
+        let bounds = Bounds::centered(None, size(px(1400.), px(880.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_background: if cfg!(target_os = "macos") {
+                WindowBackgroundAppearance::Blurred
+            } else if cfg!(target_os = "windows") {
+                WindowBackgroundAppearance::MicaBackdrop
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
             titlebar: Some(TitlebarOptions {
                 title: Some(APP_NAME.into()),
-                ..Default::default()
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(14.))),
             }),
             window_min_size: Some(size(px(900.), px(560.))),
             app_id: Some("com.repoatlas.app".to_string()),
             ..Default::default()
         };
         let window = cx
-            .open_window(options, |window, cx| cx.new(|cx| AtlasApp::new(window, cx)))
+            .open_window(options, move |window, cx| {
+                cx.new(|cx| AtlasApp::new(Arc::clone(&http), window, cx))
+            })
             .expect("failed to open the main window");
 
         // Feeds addresses from the command line / OS into the running window.

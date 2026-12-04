@@ -1,4 +1,5 @@
-//! Color theme. Dark and light palettes.
+//! Color theme: modern rounded GitHub/Zed-inspired dark & light palettes with
+//! translucent window vibrancy support and gradient accent tokens.
 
 use atlas_core::settings::ThemeChoice;
 use gpui::{Global, Hsla, rgba};
@@ -9,13 +10,17 @@ fn c(hex: u32) -> Hsla {
 
 /// The ten lane colors of the commit graph (identical in every theme).
 const LANES: [u32; 10] = [
-    0x15A0BFFF, 0x0669F7FF, 0x8E00C2FF, 0xC517B6FF, 0xD90171FF, 0xCD0101FF, 0xF25D2EFF, 0xF2CA33FF,
-    0x7BD938FF, 0x2ECE9DFF,
+    0x15A0BFFF, 0x2F81F7FF, 0xA371F7FF, 0xD264B6FF, 0xF778BAFF, 0xF85149FF, 0xFB8F44FF, 0xE3B341FF,
+    0x56D364FF, 0x39C5CFFF,
 ];
 
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub is_dark: bool,
+    /// Translucent outer chrome backdrop so macOS vibrancy / Windows Mica subtly shines through.
+    pub window_bg: Hsla,
+    /// Translucent macOS/Windows source-list sidebar backdrop.
+    pub sidebar_bg: Hsla,
     pub app_bg: Hsla,
     pub toolbar_bg: Hsla,
     pub toolbar_hover: Hsla,
@@ -32,7 +37,9 @@ pub struct Theme {
     pub text_on_accent: Hsla,
     pub link: Hsla,
     pub accent: Hsla,
+    pub accent_end: Hsla,
     pub accent_soft: Hsla,
+    pub glow: Hsla,
     pub selected_row: Hsla,
     pub hover_row: Hsla,
     pub added_line: Hsla,
@@ -53,70 +60,102 @@ impl Theme {
     pub fn dark() -> Theme {
         Theme {
             is_dark: true,
-            app_bg: c(0x1C1E23FF),
-            toolbar_bg: c(0x2A2D34FF),
-            toolbar_hover: c(0x33373FFF),
-            panel_bg: c(0x272A31FF),
-            panel_raised: c(0x32363FFF),
-            panel_top: c(0x3D424DFF),
-            border: c(0xFFFFFF1F),
-            border_subtle: c(0xFFFFFF0F),
-            text: c(0xFFFFFFFF),
-            text_normal: c(0xFFFFFFD9),
-            text_secondary: c(0xFFFFFF99),
-            text_disabled: c(0xFFFFFF66),
-            text_accent: c(0x93A9ECFF),
+            window_bg: if cfg!(target_os = "macos") {
+                c(0x0B0E14C4)
+            } else if cfg!(target_os = "windows") {
+                c(0x0B0E14D8)
+            } else {
+                c(0x0B0E14FF)
+            },
+            sidebar_bg: if cfg!(target_os = "macos") {
+                c(0x141923C4)
+            } else if cfg!(target_os = "windows") {
+                c(0x141923DA)
+            } else {
+                c(0x151A23FF)
+            },
+            app_bg: c(0x0D1117FF),
+            toolbar_bg: c(0x131820FF),
+            toolbar_hover: c(0x222936FF),
+            panel_bg: c(0x151A23FF),
+            panel_raised: c(0x1C222EFF),
+            panel_top: c(0x262E3DFF),
+            border: c(0xFFFFFF1C),
+            border_subtle: c(0xFFFFFF0E),
+            text: c(0xF0F6FCFF),
+            text_normal: c(0xE6EDF3E0),
+            text_secondary: c(0x9BA6B6FF),
+            text_disabled: c(0x6E7681FF),
+            text_accent: c(0x79C0FFFF),
             text_on_accent: c(0xFFFFFFFF),
-            link: c(0x40C5ECFF),
-            accent: c(0x4D88FFFF),
-            accent_soft: c(0x4D88FF33),
-            selected_row: c(0x4D88FF33),
-            hover_row: c(0x4D88FF1A),
-            added_line: c(0x5CB85C33),
-            deleted_line: c(0xD9413D33),
-            added_word: c(0x5CB85C66),
-            deleted_word: c(0xD9413D66),
-            success: c(0x5CB85CFF),
-            warning: c(0xDE9B43FF),
-            danger: c(0xD9413DFF),
+            link: c(0x58A6FFFF),
+            accent: c(0x4F8EFFFF),
+            accent_end: c(0x2F6FE8FF),
+            accent_soft: c(0x388BFD2B),
+            glow: c(0x58A6FF1F),
+            selected_row: c(0x388BFD2E),
+            hover_row: c(0xFFFFFF0D),
+            added_line: c(0x2EA04328),
+            deleted_line: c(0xF8514928),
+            added_word: c(0x2EA04362),
+            deleted_word: c(0xF8514962),
+            success: c(0x3FB950FF),
+            warning: c(0xE3B341FF),
+            danger: c(0xF85149FF),
             merged: c(0xA371F7FF),
-            overlay: c(0x00000099),
-            code_bg: c(0x1C1E23FF),
+            overlay: c(0x05070BB2),
+            code_bg: c(0x0D1117FF),
         }
     }
 
     pub fn light() -> Theme {
         Theme {
             is_dark: false,
-            app_bg: c(0xFCFCFCFF),
-            toolbar_bg: c(0xFAFAFAFF),
-            toolbar_hover: c(0xEBEBEBFF),
-            panel_bg: c(0xF3F3F3FF),
-            panel_raised: c(0xFAFAFAFF),
-            panel_top: c(0xFFFFFFFF),
-            border: c(0xCCCCCCFF),
-            border_subtle: c(0xE6E6E6FF),
-            text: c(0x000000FF),
-            text_normal: c(0x000000D9),
-            text_secondary: c(0x00000099),
-            text_disabled: c(0x00000066),
-            text_accent: c(0x395BBFFF),
+            window_bg: if cfg!(target_os = "macos") {
+                c(0xECEFF4CC)
+            } else if cfg!(target_os = "windows") {
+                c(0xECEFF4D8)
+            } else {
+                c(0xECEFF4FF)
+            },
+            sidebar_bg: if cfg!(target_os = "macos") {
+                c(0xF6F8FAC8)
+            } else if cfg!(target_os = "windows") {
+                c(0xF6F8FADA)
+            } else {
+                c(0xF6F8FAFF)
+            },
+            app_bg: c(0xFFFFFFFF),
+            toolbar_bg: c(0xF6F8FAFF),
+            toolbar_hover: c(0xE8EDF3FF),
+            panel_bg: c(0xF6F8FAFF),
+            panel_raised: c(0xFFFFFFFF),
+            panel_top: c(0xEEF2F7FF),
+            border: c(0xD0D7DEFF),
+            border_subtle: c(0xE4E9EFFF),
+            text: c(0x1F2328FF),
+            text_normal: c(0x24292FE6),
+            text_secondary: c(0x59636EFF),
+            text_disabled: c(0x8C959FFF),
+            text_accent: c(0x0969DAFF),
             text_on_accent: c(0xFFFFFFFF),
-            link: c(0x005C95FF),
-            accent: c(0x4D88FFFF),
-            accent_soft: c(0x4D88FF26),
-            selected_row: c(0x5F8EED33),
-            hover_row: c(0x5F8EED19),
-            added_line: c(0x00A85726),
-            deleted_line: c(0x9F1A1626),
-            added_word: c(0x00A85755),
-            deleted_word: c(0x9F1A1655),
-            success: c(0x00A857FF),
-            warning: c(0xDE9B43FF),
-            danger: c(0x9F1A16FF),
+            link: c(0x0969DAFF),
+            accent: c(0x2563EBFF),
+            accent_end: c(0x1D4ED8FF),
+            accent_soft: c(0x2563EB1F),
+            glow: c(0x2563EB14),
+            selected_row: c(0x2563EB24),
+            hover_row: c(0x0000000A),
+            added_line: c(0x1A7F371E),
+            deleted_line: c(0xCF222E1E),
+            added_word: c(0x1A7F3748),
+            deleted_word: c(0xCF222E48),
+            success: c(0x1A7F37FF),
+            warning: c(0xBF8700FF),
+            danger: c(0xCF222EFF),
             merged: c(0x8250DFFF),
-            overlay: c(0xC8C8C8CC),
-            code_bg: c(0xFCFCFCFF),
+            overlay: c(0x1F232866),
+            code_bg: c(0xFFFFFFF0),
         }
     }
 
@@ -134,8 +173,19 @@ impl Theme {
     /// Soft background used for ref chips, derived from a lane color.
     pub fn lane_soft(&self, index: usize) -> Hsla {
         let mut color = self.lane(index);
-        color.a = if self.is_dark { 0.28 } else { 0.18 };
+        color.a = if self.is_dark { 0.24 } else { 0.16 };
         color
+    }
+}
+
+/// Native OS sans-serif UI font so controls match macOS / Windows look and feel.
+pub fn ui_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        ".AppleSystemUIFont"
+    } else if cfg!(target_os = "windows") {
+        "Segoe UI"
+    } else {
+        "sans-serif"
     }
 }
 
@@ -147,6 +197,15 @@ pub fn mono_font() -> &'static str {
         "Consolas"
     } else {
         "monospace"
+    }
+}
+
+/// Platform-native primary keyboard shortcut label (`⌘P` on macOS, `Ctrl+P` elsewhere).
+pub fn shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
     }
 }
 

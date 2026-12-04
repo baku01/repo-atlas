@@ -133,6 +133,42 @@ impl Http {
         cache.bytes = 0;
     }
 
+    /// POST with `application/x-www-form-urlencoded` body (used by OAuth device flow).
+    pub fn post_form(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        form: &[(&str, &str)],
+    ) -> Result<Response> {
+        let mut request = self.agent.post(url);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        match request.send_form(form) {
+            Ok(response) => self.read_uncached(response),
+            Err(ureq::Error::Status(code, response)) => {
+                Err(self.map_status_error(code, response, url))
+            }
+            Err(ureq::Error::Transport(transport)) => Err(Error::Network(transport.to_string())),
+        }
+    }
+
+    fn read_uncached(&self, response: ureq::Response) -> Result<Response> {
+        let status = response.status();
+        let headers = collect_headers(&response);
+        let mut body = Vec::new();
+        response
+            .into_reader()
+            .take(MAX_BODY_BYTES)
+            .read_to_end(&mut body)
+            .map_err(|e| Error::Network(e.to_string()))?;
+        Ok(Response {
+            status,
+            headers,
+            body,
+        })
+    }
+
     /// GET with retries on transient failures. Conditional requests (`ETag`) are used when
     /// a cached copy exists, which is free of charge against GitHub's rate limit.
     pub fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response> {
