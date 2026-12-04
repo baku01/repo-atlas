@@ -2,11 +2,13 @@
 //! adapted from CameronFoxly's "Birds" (ascii-motion.app) using staggered toroidal wrapping
 //! so the flock flies continuously without empty gaps or jump cuts.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use atlas_core::ascii_cinema::{AsciiLine, AsciiScene};
 use gpui::{
-    Animation, AnimationExt, AnyElement, FontWeight, HighlightStyle, StyledText, div, prelude::*,
-    px,
+    Animation, AnimationExt, AnyElement, FontWeight, HighlightStyle, Hsla, StyledText, div,
+    prelude::*, px, rgba,
 };
 
 use crate::theme::{Theme, mono_font};
@@ -234,38 +236,166 @@ fn styled_ascii_line(line: String, t: &Theme) -> StyledText {
     StyledText::new(line).with_highlights(highlights)
 }
 
-/// Interactive-free, GPU-animated seamless ASCII birds header banner for the opening screen.
-pub fn render_banner(t: Theme) -> AnyElement {
+fn cinema_rgb_to_hsla(rgb: u32, dark: bool) -> Hsla {
+    if dark {
+        rgba((rgb << 8) | 0xFF).into()
+    } else {
+        let r = (((rgb >> 16) & 0xFF) as f32 * 0.62) as u32;
+        let g = (((rgb >> 8) & 0xFF) as f32 * 0.62) as u32;
+        let b = ((rgb & 0xFF) as f32 * 0.62) as u32;
+        rgba((r << 24) | (g << 16) | (b << 8) | 0xFF).into()
+    }
+}
+
+fn styled_cinema_line(line: &AsciiLine, dark: bool) -> StyledText {
+    let highlights: Vec<_> = line
+        .spans
+        .iter()
+        .map(|(range, rgb)| {
+            (
+                range.clone(),
+                HighlightStyle {
+                    color: Some(cinema_rgb_to_hsla(*rgb, dark)),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    StyledText::new(line.text.clone()).with_highlights(highlights)
+}
+
+/// GPU-animated dense ASCII cinema hero banner for the opening screen.
+///
+/// Plays dense full-color animated scenes fetched from live Movie / TV Series / Anime APIs
+/// (`archive.org`, `nekos.best`, `otakugifs.xyz`), falling back seamlessly to the built-in
+/// infinite looping Birds animation while loading or offline.
+pub fn render_cinema_banner(
+    scene: Option<Arc<AsciiScene>>,
+    scene_seq: usize,
+    loading: bool,
+    t: Theme,
+    shuffle_button: AnyElement,
+) -> AnyElement {
+    let (badge_cat, badge_title) = match &scene {
+        Some(s) => (s.category, s.title.clone()),
+        None if loading => ("CINEMA", "Loading iconic scene…".to_string()),
+        None => ("ASCII", "Birds in Flight".to_string()),
+    };
+
+    let stage: AnyElement = if let Some(scene) = scene {
+        let duration = Duration::from_millis(scene.total_duration_ms());
+        let dark = t.is_dark;
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .with_animation(
+                ("ascii-cinema-loop", scene_seq),
+                Animation::new(duration).repeat(),
+                move |container, delta| {
+                    let frame = scene.frame_at(delta);
+                    let mut stack = div()
+                        .flex()
+                        .flex_col()
+                        .font_family(mono_font())
+                        .text_size(px(8.0))
+                        .line_height(px(8.2))
+                        .whitespace_nowrap();
+                    for line in &frame.lines {
+                        stack = stack.child(styled_cinema_line(line, dark));
+                    }
+                    container.child(stack)
+                },
+            )
+            .into_any_element()
+    } else {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .with_animation(
+                "ascii-birds-loop",
+                Animation::new(Duration::from_millis(6400)).repeat(),
+                move |container, delta| {
+                    let lines = render_grid(delta);
+                    let mut stack = div()
+                        .flex()
+                        .flex_col()
+                        .font_family(mono_font())
+                        .text_size(px(10.5))
+                        .line_height(px(10.5))
+                        .whitespace_nowrap();
+                    for line in lines {
+                        stack = stack.child(styled_ascii_line(line, &t));
+                    }
+                    container.child(stack)
+                },
+            )
+            .into_any_element()
+    };
+
+    let caption_bg = if t.is_dark {
+        t.panel_bg.opacity(0.84)
+    } else {
+        t.panel_raised.opacity(0.88)
+    };
+
     div()
+        .relative()
         .w_full()
-        .h(px(118.))
-        .px(px(14.))
-        .py(px(10.))
+        .h(px(192.))
         .rounded(px(11.))
         .border_1()
         .border_color(t.border_subtle)
-        .bg(t.code_bg.opacity(if t.is_dark { 0.85 } else { 0.72 }))
+        .bg(t.code_bg.opacity(if t.is_dark { 0.92 } else { 0.78 }))
         .overflow_hidden()
-        .flex()
-        .items_center()
-        .justify_center()
-        .with_animation(
-            "ascii-birds-loop",
-            Animation::new(Duration::from_millis(6400)).repeat(),
-            move |container, delta| {
-                let lines = render_grid(delta);
-                let mut stack = div()
-                    .flex()
-                    .flex_col()
-                    .font_family(mono_font())
-                    .text_size(px(10.5))
-                    .line_height(px(10.5))
-                    .whitespace_nowrap();
-                for line in lines {
-                    stack = stack.child(styled_ascii_line(line, &t));
-                }
-                container.child(stack)
-            },
+        .child(stage)
+        .child(
+            div()
+                .absolute()
+                .bottom(px(8.))
+                .left(px(10.))
+                .right(px(10.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .max_w(px(420.))
+                        .px(px(8.))
+                        .h(px(22.))
+                        .rounded_full()
+                        .bg(caption_bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_accent)
+                                .child(badge_cat),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(t.text_secondary)
+                                .child(badge_title),
+                        ),
+                )
+                .child(shuffle_button),
         )
         .into_any_element()
 }
