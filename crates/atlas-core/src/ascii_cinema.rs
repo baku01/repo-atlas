@@ -405,7 +405,7 @@ pub fn decode_gif_to_ascii(
             continue;
         }
         let (num, den) = frame.delay().numer_denom_ms();
-        let base_ms = if den == 0 { 80 } else { num / den };
+        let base_ms = num.checked_div(den).unwrap_or(80);
         let delay_ms = (base_ms.max(40) * step as u32).clamp(45, 180);
         let lines = image_to_dense_ascii(frame.buffer());
         frames.push(AsciiFrame { lines, delay_ms });

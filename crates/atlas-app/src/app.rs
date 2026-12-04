@@ -154,7 +154,6 @@ pub struct AtlasApp {
     ascii_seq: usize,
     ascii_loading: bool,
     ascii_seed: u64,
-    _ascii_task: Option<gpui::Task<()>>,
     // Updates
     update: UpdateState,
     update_hidden: bool,
@@ -306,7 +305,6 @@ impl AtlasApp {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0x42A1_5EED),
-            _ascii_task: None,
             update: UpdateState::Idle,
             update_hidden: false,
             last_title: String::new(),
@@ -340,7 +338,7 @@ impl AtlasApp {
         self.ascii_seed = self.ascii_seed.wrapping_add(1);
         let seed = self.ascii_seed;
         let http = Arc::clone(&self.http);
-        let task = run_async(
+        run_async(
             cx,
             move || ascii_cinema::fetch_random_scene(&http, seed),
             |this, result, cx| {
@@ -352,7 +350,6 @@ impl AtlasApp {
                 cx.notify();
             },
         );
-        self._ascii_task = Some(task);
         cx.notify();
     }
 
@@ -1093,7 +1090,7 @@ impl AtlasApp {
                 .gap(px(6.))
                 .h(px(28.))
                 .px(px(11.))
-                .rounded(px(8.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(if active {
                     t.border
@@ -1168,7 +1165,7 @@ impl AtlasApp {
                             .items_center()
                             .justify_center()
                             .size(px(18.))
-                            .rounded_full()
+                            .rounded(px(4.))
                             .text_size(px(13.))
                             .text_color(t.text_secondary)
                             .tooltip(ui::tooltip("Close tab"))
@@ -1211,7 +1208,7 @@ impl AtlasApp {
                 .h(px(28.))
                 .pl(px(5.))
                 .pr(px(10.))
-                .rounded_full()
+                .rounded(px(6.))
                 .border_1()
                 .border_color(t.border)
                 .bg(t.panel_raised)
@@ -1246,7 +1243,7 @@ impl AtlasApp {
                 .gap(px(6.))
                 .h(px(28.))
                 .px(px(11.))
-                .rounded_full()
+                .rounded(px(6.))
                 .border_1()
                 .border_color(accent.opacity(0.42))
                 .bg(accent_soft)
@@ -1306,7 +1303,7 @@ impl AtlasApp {
                         ui::ghost_button("tab-new", "", t)
                             .size(px(26.))
                             .px(px(0.))
-                            .rounded_full()
+                            .rounded(px(6.))
                             .tooltip(ui::tooltip(new_tab_tip))
                             .child(file_icons::ui_icon("plus", 13., t.text_secondary))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1511,7 +1508,7 @@ impl AtlasApp {
             .mb(px(8.))
             .h(px(36.))
             .px(px(14.))
-            .rounded(px(10.))
+            .rounded(px(8.))
             .border_1()
             .border_color(t.border)
             .overflow_hidden()
@@ -1664,7 +1661,7 @@ impl AtlasApp {
                         .items_center()
                         .justify_center()
                         .size(px(22.))
-                        .rounded_full()
+                        .rounded(px(5.))
                         .text_size(px(13.))
                         .text_color(t.text_disabled)
                         .tooltip(ui::tooltip(tooltip_text))
@@ -1715,35 +1712,33 @@ impl AtlasApp {
             })
             .collect();
 
-        let vis_pill = |id: &'static str, label: String, mode: RepoVisibility| {
+        let vis_segment = |id: &'static str, label: String, mode: RepoVisibility| {
             let active = self.my_repos_visibility == mode;
-            let hover_bg = t.panel_top;
+            let hover_bg = t.toolbar_hover;
             let active_bg = t.selected_row;
             let text = t.text;
-            let accent = t.accent;
             div()
                 .id(id)
                 .flex()
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded_full()
-                .border_1()
-                .border_color(if active { accent } else { t.border })
+                .h(px(22.))
+                .px(px(9.))
+                .rounded(px(5.))
                 .bg(if active {
-                    t.accent_soft
-                } else {
                     t.panel_raised
-                })
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if active {
-                    t.text_accent
                 } else {
-                    t.text_secondary
+                    transparent_black()
                 })
+                .when(active, |d| d.shadow_xs())
+                .text_size(px(11.))
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { t.text } else { t.text_secondary })
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .when(!active, |d| {
@@ -1790,9 +1785,18 @@ impl AtlasApp {
                 let url = repo.web_url.clone();
                 let hover = t.hover_row;
                 let selected = t.selected_row;
-                let (host_label, host_bg, host_fg) = match repo.kind {
-                    ProviderKind::GitHub => ("GitHub", t.accent_soft, t.text_accent),
-                    ProviderKind::GitLab => ("GitLab", t.warning.opacity(0.18), t.warning),
+                let provider_icon = match repo.kind {
+                    ProviderKind::GitHub => {
+                        file_icons::ui_icon("github", 14., t.text_secondary).into_any_element()
+                    }
+                    ProviderKind::GitLab => {
+                        file_icons::render_svg("gitlab", px(14.), t.text_secondary)
+                            .into_any_element()
+                    }
+                };
+                let provider_tip = match repo.kind {
+                    ProviderKind::GitHub => "GitHub repository",
+                    ProviderKind::GitLab => "GitLab repository",
                 };
                 rows_col = rows_col.child(
                     div()
@@ -1800,12 +1804,12 @@ impl AtlasApp {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(10.))
                         .w_full()
                         .h(px(44.))
                         .min_h(px(44.))
                         .px(px(10.))
-                        .rounded(px(8.))
+                        .rounded(px(6.))
                         .overflow_hidden()
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
@@ -1813,25 +1817,17 @@ impl AtlasApp {
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.open_repo(&url, window, cx)
                         }))
-                        .child(ui::chip(host_label, host_bg, host_fg))
-                        .when(repo.is_private, |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .px(px(7.))
-                                    .h(px(18.))
-                                    .rounded_full()
-                                    .bg(t.warning.opacity(0.18))
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.warning)
-                                    .child(file_icons::ui_icon("lock_outlined", 10., t.warning))
-                                    .child("Private"),
-                            )
-                        })
+                        .child(
+                            div()
+                                .id(("my-repo-host", ix))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(20.))
+                                .tooltip(ui::tooltip(provider_tip))
+                                .child(provider_icon),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -1859,6 +1855,30 @@ impl AtlasApp {
                                     )
                                 }),
                         )
+                        .when(repo.is_private, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .px(px(6.))
+                                    .h(px(20.))
+                                    .rounded(px(5.))
+                                    .bg(t.panel_raised)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_secondary)
+                                    .child(file_icons::ui_icon(
+                                        "lock_outlined",
+                                        10.,
+                                        t.text_secondary,
+                                    ))
+                                    .child("Private"),
+                            )
+                        })
                         .when_some(repo.language.clone(), |d, lang| {
                             d.child(
                                 div()
@@ -1915,24 +1935,35 @@ impl AtlasApp {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(vis_pill(
-                                "vis-all",
-                                format!("All ({total})"),
-                                RepoVisibility::All,
-                            ))
-                            .child(vis_pill(
-                                "vis-priv",
-                                format!("Private ({private_count})"),
-                                RepoVisibility::Private,
-                            ))
-                            .child(vis_pill(
-                                "vis-pub",
-                                format!("Public ({public_count})"),
-                                RepoVisibility::Public,
-                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .p(px(2.))
+                                    .rounded(px(7.))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .child(vis_segment(
+                                        "vis-all",
+                                        format!("All ({total})"),
+                                        RepoVisibility::All,
+                                    ))
+                                    .child(vis_segment(
+                                        "vis-priv",
+                                        format!("Private ({private_count})"),
+                                        RepoVisibility::Private,
+                                    ))
+                                    .child(vis_segment(
+                                        "vis-pub",
+                                        format!("Public ({public_count})"),
+                                        RepoVisibility::Public,
+                                    )),
+                            )
                             .child(
                                 ui::ghost_button("my-repos-refresh", "Refresh", t)
-                                    .h(px(24.))
+                                    .h(px(26.))
                                     .text_size(px(11.))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                                         this.http.clear_cache();
@@ -1947,7 +1978,7 @@ impl AtlasApp {
                     .flex_col()
                     .gap(px(8.))
                     .p(px(8.))
-                    .rounded(px(12.))
+                    .rounded(px(10.))
                     .bg(t.panel_bg)
                     .border_1()
                     .border_color(t.border)
@@ -1978,7 +2009,7 @@ impl AtlasApp {
                 .flex_col()
                 .gap(px(2.))
                 .p(px(6.))
-                .rounded(px(12.))
+                .rounded(px(10.))
                 .bg(t.panel_bg)
                 .border_1()
                 .border_color(t.border)
@@ -2050,7 +2081,7 @@ impl AtlasApp {
             .min_h(px(0.))
             .mx(px(8.))
             .mb(px(8.))
-            .rounded(px(12.))
+            .rounded(px(10.))
             .border_1()
             .border_color(t.border)
             .bg(t.app_bg)
@@ -2078,7 +2109,7 @@ impl AtlasApp {
                             .child(
                                 div()
                                     .p(px(20.))
-                                    .rounded(px(14.))
+                                    .rounded(px(10.))
                                     .border_1()
                                     .border_color(t.border)
                                     .bg(linear_gradient(
@@ -2100,7 +2131,7 @@ impl AtlasApp {
                                             .gap(px(4.))
                                             .h(px(22.))
                                             .px(px(8.))
-                                            .rounded_full()
+                                            .rounded(px(6.))
                                             .bg(if t.is_dark {
                                                 t.panel_bg.opacity(0.86)
                                             } else {
@@ -2607,7 +2638,7 @@ impl AtlasApp {
                     .max_w(px(580.))
                     .max_h_full()
                     .overflow_hidden()
-                    .rounded(px(14.))
+                    .rounded(px(10.))
                     .bg(t.panel_raised)
                     .border_1()
                     .border_color(t.border)
@@ -2634,7 +2665,7 @@ impl AtlasApp {
                                 ui::ghost_button("login-x", "", t)
                                     .size(px(26.))
                                     .px(px(0.))
-                                    .rounded_full()
+                                    .rounded(px(6.))
                                     .tooltip(ui::tooltip("Close (Esc)"))
                                     .child(file_icons::ui_icon("close", 13., t.text_secondary))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -2959,7 +2990,7 @@ impl AtlasApp {
                     .max_w(px(620.))
                     .max_h_full()
                     .overflow_hidden()
-                    .rounded(px(14.))
+                    .rounded(px(10.))
                     .bg(t.panel_raised)
                     .border_1()
                     .border_color(t.border)
@@ -2986,7 +3017,7 @@ impl AtlasApp {
                                 ui::ghost_button("settings-x", "", t)
                                     .size(px(26.))
                                     .px(px(0.))
-                                    .rounded_full()
+                                    .rounded(px(6.))
                                     .tooltip(ui::tooltip("Close (Esc)"))
                                     .child(file_icons::ui_icon("close", 13., t.text_secondary))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
