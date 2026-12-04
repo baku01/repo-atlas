@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.3](https://github.com/baku01/repo-atlas/compare/v0.1.2...v0.1.3) (2026-12-04)
+
+
+### Features
+
+* add dynamic dense colored ASCII cinema engine rotating iconic movie, series & anime scenes from live APIs ([ed136dd](https://github.com/baku01/repo-atlas/commit/ed136dd4f606b908649c9ab05d6a8371fcd64ba6))
+
+
+### Bug Fixes
+
+* fix GPUI scroll containers, horizontal clipping, and replace all emojis with Zed-style SVGs ([6e08a61](https://github.com/baku01/repo-atlas/commit/6e08a6165bb409d59df0f2a17909c555f072e2e3))
+* unify native corner radii, clean up repository list badges, and fix clippy/task types ([168f54e](https://github.com/baku01/repo-atlas/commit/168f54eb05378da4a8267685c69530609374d367))
+
 ## [0.1.2](https://github.com/baku01/repo-atlas/compare/v0.1.1...v0.1.2) (2026-12-04)
 
 
