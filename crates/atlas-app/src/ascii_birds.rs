@@ -11,7 +11,7 @@ use gpui::{
     linear_color_stop, linear_gradient, prelude::*, pulsating_between, px, rgba,
 };
 
-use crate::theme::{Theme, mono_font};
+use crate::theme::{Theme, default_mono_font};
 
 /// Same grid as the cinema scenes, so the stage keeps its size when a scene replaces the birds.
 const COLS: usize = 96;
@@ -365,7 +365,7 @@ pub fn render_cinema_banner(banner: CinemaBanner, t: Theme, next_button: AnyElem
         .flex()
         .flex_col()
         .flex_none()
-        .font_family(mono_font())
+        .font_family(default_mono_font())
         .text_size(px(font))
         .line_height(px(line_height))
         .whitespace_nowrap();

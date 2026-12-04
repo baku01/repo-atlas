@@ -36,6 +36,7 @@ use crate::settings_global::SettingsGlobal;
 fn main() {
     atlas_core::update::cleanup_stale();
     let settings = Settings::load();
+    theme::apply_fonts(&settings);
 
     // Addresses passed on the command line (`repo-atlas https://github.com/o/r`).
     let (sender, receiver) = mpsc::channel::<String>();

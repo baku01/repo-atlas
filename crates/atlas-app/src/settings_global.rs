@@ -14,6 +14,7 @@ pub fn update_settings(cx: &mut App, change: impl FnOnce(&mut Settings)) {
     if let Err(error) = settings.save() {
         log::warn!("cannot save settings: {error}");
     }
+    crate::theme::apply_fonts(&settings);
     cx.set_global(SettingsGlobal(settings));
     cx.refresh_windows();
 }
