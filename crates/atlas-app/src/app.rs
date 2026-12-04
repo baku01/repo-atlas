@@ -1,8 +1,11 @@
-//! Root view: tab bar, home screen, settings dialog and the auto-update banner.
+//! Root view: unified translucent titlebar + pill tab bar, modern home screen with
+//! authenticated private repository browser, Sign-in / Accounts modal, settings dialog,
+//! and auto-update banner.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use atlas_core::auth::{self, AccountProfile, AccountRepo, DeviceCode, DevicePoll};
 use atlas_core::http::Http;
 use atlas_core::provider;
 use atlas_core::settings::{ThemeChoice, UpdateMode, updates_dir};
@@ -10,11 +13,14 @@ use atlas_core::update::{self, Relaunch, ReleaseInfo, UpdateConfig};
 use atlas_core::url::{self, KnownHost, ProviderKind};
 use atlas_core::util;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    KeyDownEvent, Menu, MenuItem, MouseButton, SystemMenuType, Window, actions, div, prelude::*,
-    px, transparent_black,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, Context, Entity,
+    FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton,
+    Rgba, SystemMenuType, Window, WindowControlArea, actions, div, ease_out_quint,
+    linear_color_stop, linear_gradient, prelude::*, px, transparent_black,
 };
 
+use crate::ascii_birds;
+use crate::avatar_cache;
 use crate::repo::RepoView;
 use crate::settings_global::{SettingsGlobal, update_settings};
 use crate::task::run_async;
@@ -30,6 +36,7 @@ actions!(
         NextTab,
         PreviousTab,
         OpenSettings,
+        OpenLogin,
         FindFile,
         RefreshRepo,
         FocusFilter,
@@ -59,6 +66,7 @@ pub fn bind_keys(cx: &mut App) {
 pub fn set_menus(cx: &mut App) {
     cx.set_menus([
         Menu::new(APP_NAME).items([
+            MenuItem::action("Accounts / Sign in…", OpenLogin),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Check for Updates…", CheckUpdates),
             MenuItem::separator(),
@@ -79,6 +87,13 @@ pub fn set_menus(cx: &mut App) {
 pub fn apply_theme(cx: &mut App) {
     let choice = cx.global::<SettingsGlobal>().0.theme;
     cx.set_global(Theme::from_choice(choice));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepoVisibility {
+    All,
+    Private,
+    Public,
 }
 
 struct TabEntry {
@@ -106,6 +121,25 @@ pub struct AtlasApp {
     active: Option<usize>,
     url_input: Entity<TextInput>,
     home_error: Option<String>,
+    // Accounts & private repository browser
+    accounts: Vec<AccountProfile>,
+    accounts_loading: bool,
+    my_repos: Vec<AccountRepo>,
+    my_repos_loading: bool,
+    my_repos_error: Option<String>,
+    my_repos_filter: Entity<TextInput>,
+    my_repos_visibility: RepoVisibility,
+    // Sign-in / Accounts modal
+    login_open: bool,
+    login_kind: ProviderKind,
+    login_host_input: Entity<TextInput>,
+    login_token_input: Entity<TextInput>,
+    login_busy: bool,
+    login_error: Option<String>,
+    login_note: Option<String>,
+    login_device: Option<DeviceCode>,
+    _device_poll: Option<gpui::Task<()>>,
+    // Settings modal
     settings_open: bool,
     github_token: Entity<TextInput>,
     gitlab_token: Entity<TextInput>,
@@ -113,16 +147,28 @@ pub struct AtlasApp {
     host_token: Entity<TextInput>,
     host_kind: ProviderKind,
     settings_note: Option<String>,
+    // Updates
     update: UpdateState,
     update_hidden: bool,
     last_title: String,
+    should_move: bool,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl AtlasApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(http: Arc<Http>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let url_input = cx.new(|cx| {
             TextInput::new("https://github.com/owner/name  or  owner/name", cx).clearable(true)
+        });
+        let my_repos_filter =
+            cx.new(|cx| TextInput::new("Filter your repositories…", cx).clearable(true));
+        let login_host_input = cx.new(|cx| {
+            TextInput::new("Host (optional — leave blank for default)", cx).clearable(true)
+        });
+        let login_token_input = cx.new(|cx| {
+            TextInput::new("Paste your personal access token", cx)
+                .masked(true)
+                .clearable(true)
         });
         let github_token = cx.new(|cx| {
             TextInput::new("github.com access token (optional)", cx)
@@ -142,6 +188,7 @@ impl AtlasApp {
                 .masked(true)
                 .clearable(true)
         });
+
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
             &url_input,
@@ -160,6 +207,39 @@ impl AtlasApp {
                 InputEvent::Cancel => {}
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &my_repos_filter,
+            window,
+            |_this, _input, event: &InputEvent, _window, cx| {
+                if *event == InputEvent::Changed {
+                    cx.notify();
+                }
+            },
+        ));
+        for input in [&login_host_input, &login_token_input] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Cancel => {
+                        if this.login_open {
+                            this.close_login(window, cx);
+                        }
+                    }
+                    InputEvent::Submit => {
+                        if this.login_open {
+                            this.submit_login_token(cx);
+                        }
+                    }
+                    InputEvent::Changed => {
+                        if this.login_error.is_some() {
+                            this.login_error = None;
+                            cx.notify();
+                        }
+                    }
+                },
+            ));
+        }
         for input in [&github_token, &gitlab_token, &host_input, &host_token] {
             subscriptions.push(cx.subscribe_in(
                 input,
@@ -179,14 +259,31 @@ impl AtlasApp {
                 },
             ));
         }
+
         let focus_handle = cx.focus_handle();
         let mut app = AtlasApp {
             focus_handle,
-            http: Arc::new(Http::new(concat!("repo-atlas/", env!("CARGO_PKG_VERSION")))),
+            http,
             tabs: Vec::new(),
             active: None,
             url_input,
             home_error: None,
+            accounts: Vec::new(),
+            accounts_loading: false,
+            my_repos: Vec::new(),
+            my_repos_loading: false,
+            my_repos_error: None,
+            my_repos_filter,
+            my_repos_visibility: RepoVisibility::All,
+            login_open: false,
+            login_kind: ProviderKind::GitHub,
+            login_host_input,
+            login_token_input,
+            login_busy: false,
+            login_error: None,
+            login_note: None,
+            login_device: None,
+            _device_poll: None,
             settings_open: false,
             github_token,
             gitlab_token,
@@ -197,8 +294,10 @@ impl AtlasApp {
             update: UpdateState::Idle,
             update_hidden: false,
             last_title: String::new(),
+            should_move: false,
             _subscriptions: subscriptions,
         };
+
         let restore = cx.global::<SettingsGlobal>().0.open_tabs.clone();
         for address in restore.iter().take(MAX_RESTORED_TABS) {
             let _ = app.open_repo_quiet(address, window, cx);
@@ -206,14 +305,391 @@ impl AtlasApp {
         if !app.tabs.is_empty() {
             app.active = Some(0);
         }
+        app.refresh_accounts(cx);
         app.start_update_loop(cx);
         let handle = app.url_input.focus_handle(cx);
         if app.tabs.is_empty() {
             handle.focus(window, cx);
         } else {
-            app.focus_content(window, cx);
+            app.focus_handle.focus(window, cx);
         }
         app
+    }
+
+    // ---- accounts & private repositories -------------------------------------------------------
+
+    /// Collects every `(host, kind, token)` pair currently configured via settings or env vars.
+    fn configured_credentials(cx: &Context<Self>) -> Vec<(String, ProviderKind, String)> {
+        let settings = cx.global::<SettingsGlobal>().0.clone();
+        let mut out = Vec::new();
+        if let Some(tok) = settings.token_for("github.com", ProviderKind::GitHub) {
+            out.push(("github.com".to_string(), ProviderKind::GitHub, tok));
+        }
+        if let Some(tok) = settings.token_for("gitlab.com", ProviderKind::GitLab) {
+            out.push(("gitlab.com".to_string(), ProviderKind::GitLab, tok));
+        }
+        for known in &settings.hosts {
+            if let Some(tok) = settings.token_for(&known.host, known.kind) {
+                out.push((known.host.clone(), known.kind, tok));
+            }
+        }
+        out
+    }
+
+    /// Verifies every configured account and loads all accessible repositories (public & private).
+    fn refresh_accounts(&mut self, cx: &mut Context<Self>) {
+        let creds = Self::configured_credentials(cx);
+        if creds.is_empty() {
+            self.accounts.clear();
+            self.my_repos.clear();
+            self.accounts_loading = false;
+            self.my_repos_loading = false;
+            self.my_repos_error = None;
+            cx.notify();
+            return;
+        }
+        self.accounts_loading = true;
+        self.my_repos_loading = true;
+        self.my_repos_error = None;
+        cx.notify();
+        let http = self.http.clone();
+        run_async(
+            cx,
+            move || {
+                let mut profiles = Vec::new();
+                let mut repos = Vec::new();
+                let mut first_error: Option<String> = None;
+                for (host, kind, token) in creds {
+                    match auth::verify_account(&http, &host, kind, &token) {
+                        Ok(profile) => {
+                            profiles.push(profile);
+                            // Fetch up to 2 pages (200 most recently updated repos including private).
+                            let mut page = 1u32;
+                            while page <= 2 {
+                                match auth::list_user_repos(&http, &host, kind, &token, page) {
+                                    Ok(result) => {
+                                        repos.extend(result.items);
+                                        match result.next_page {
+                                            Some(next) if next > page => page = next,
+                                            _ => break,
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if first_error.is_none() {
+                                            first_error = Some(err.to_string());
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!("account verification failed for {host}: {err}");
+                            if first_error.is_none() {
+                                first_error = Some(format!("{host}: {err}"));
+                            }
+                        }
+                    }
+                }
+                repos.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                (profiles, repos, first_error)
+            },
+            |this, (profiles, repos, error), cx| {
+                this.accounts = profiles;
+                this.my_repos = repos;
+                this.accounts_loading = false;
+                this.my_repos_loading = false;
+                this.my_repos_error = error;
+                cx.notify();
+            },
+        );
+    }
+
+    /// Reconnects every open repository tab using the latest saved credentials so previously
+    /// inaccessible private repos unlock immediately after signing in.
+    fn reconnect_tabs(&self, cx: &mut Context<Self>) {
+        self.http.clear_cache();
+        let settings = cx.global::<SettingsGlobal>().0.clone();
+        for tab in &self.tabs {
+            let view = tab.view.clone();
+            let http = self.http.clone();
+            view.update(cx, |repo_view, cx| {
+                let token = settings.token_for(&repo_view.repo.host, repo_view.repo.kind);
+                repo_view.reconnect(token, http, cx);
+            });
+        }
+    }
+
+    fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.login_open = true;
+        self.login_error = None;
+        self.login_note = None;
+        self.login_device = None;
+        self._device_poll = None;
+        self.login_token_input
+            .update(cx, |i, cx| i.set_text("", cx));
+        let handle = self.login_token_input.focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.login_open = false;
+        self.login_busy = false;
+        self.login_device = None;
+        self._device_poll = None;
+        let active = self.active;
+        self.select_tab(active, window, cx);
+    }
+
+    fn complete_sign_in(
+        &mut self,
+        host: String,
+        kind: ProviderKind,
+        token: String,
+        profile: AccountProfile,
+        cx: &mut Context<Self>,
+    ) {
+        let is_default_host = (kind == ProviderKind::GitHub && host == "github.com")
+            || (kind == ProviderKind::GitLab && host == "gitlab.com");
+        update_settings(cx, |s| {
+            if !is_default_host {
+                s.hosts.retain(|h| !h.host.eq_ignore_ascii_case(&host));
+                s.hosts.push(KnownHost {
+                    host: host.clone(),
+                    kind,
+                });
+            }
+            s.set_token(&host, &token);
+        });
+        self.login_busy = false;
+        self.login_error = None;
+        self.login_device = None;
+        self._device_poll = None;
+        self.login_token_input
+            .update(cx, |i, cx| i.set_text("", cx));
+        self.login_host_input.update(cx, |i, cx| i.set_text("", cx));
+        self.login_note = Some(format!(
+            "Signed in as {} on {}. Your private repositories are now available.",
+            profile.display_handle(),
+            profile.host
+        ));
+        self.reconnect_tabs(cx);
+        self.refresh_accounts(cx);
+        cx.notify();
+    }
+
+    fn submit_login_token(&mut self, cx: &mut Context<Self>) {
+        if self.login_busy {
+            return;
+        }
+        let kind = self.login_kind;
+        let raw_host = self.login_host_input.read(cx).text();
+        let host = auth::clean_host(&raw_host, kind);
+        let token = self.login_token_input.read(cx).text().trim().to_string();
+        if host.contains('/') || host.contains(' ') {
+            self.login_error =
+                Some("Host must be a bare hostname such as gitlab.example.org.".to_string());
+            cx.notify();
+            return;
+        }
+        if token.is_empty() {
+            self.login_error = Some("Paste your personal access token to sign in.".to_string());
+            cx.notify();
+            return;
+        }
+        self.verify_and_sign_in(host, kind, token, cx);
+    }
+
+    fn verify_and_sign_in(
+        &mut self,
+        host: String,
+        kind: ProviderKind,
+        token: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.login_busy = true;
+        self.login_error = None;
+        self.login_note = None;
+        cx.notify();
+        let http = self.http.clone();
+        let check_host = host.clone();
+        let check_token = token.clone();
+        run_async(
+            cx,
+            move || auth::verify_account(&http, &check_host, kind, &check_token),
+            move |this, result, cx| match result {
+                Ok(profile) => this.complete_sign_in(host, kind, token, profile, cx),
+                Err(error) => {
+                    this.login_busy = false;
+                    this.login_error = Some(format!("Sign in failed: {error}"));
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn import_cli_login(&mut self, cx: &mut Context<Self>) {
+        if self.login_busy {
+            return;
+        }
+        let kind = self.login_kind;
+        let host = auth::clean_host(&self.login_host_input.read(cx).text(), kind);
+        self.login_busy = true;
+        self.login_error = None;
+        self.login_note = None;
+        cx.notify();
+        let http = self.http.clone();
+        let check_host = host.clone();
+        run_async(
+            cx,
+            move || -> Result<(String, AccountProfile), String> {
+                let cli_name = if kind == ProviderKind::GitHub {
+                    "gh"
+                } else {
+                    "glab"
+                };
+                let token = auth::detect_cli_token(kind, &check_host).ok_or_else(|| {
+                    format!(
+                        "No active `{cli_name}` session found for {check_host}. Use the browser button below to generate a token."
+                    )
+                })?;
+                let profile = auth::verify_account(&http, &check_host, kind, &token)
+                    .map_err(|e| format!("Token from `{cli_name}` could not be verified: {e}"))?;
+                Ok((token, profile))
+            },
+            move |this, result, cx| match result {
+                Ok((token, profile)) => this.complete_sign_in(host, kind, token, profile, cx),
+                Err(message) => {
+                    this.login_busy = false;
+                    this.login_error = Some(message);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn start_device_login(&mut self, client_id: String, cx: &mut Context<Self>) {
+        if self.login_busy {
+            return;
+        }
+        let host = auth::clean_host(&self.login_host_input.read(cx).text(), ProviderKind::GitHub);
+        self.login_busy = true;
+        self.login_error = None;
+        self.login_note = None;
+        cx.notify();
+        let http = self.http.clone();
+        let req_host = host.clone();
+        let cid = client_id.clone();
+        run_async(
+            cx,
+            move || auth::start_github_device_flow(&http, &req_host, &cid),
+            move |this, result, cx| match result {
+                Ok(code) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(code.user_code.clone()));
+                    cx.open_url(&code.verification_uri);
+                    this.login_busy = false;
+                    this.login_device = Some(code.clone());
+                    this.spawn_device_poll(host, client_id, code, cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.login_busy = false;
+                    this.login_error = Some(format!("Could not start device login: {err}"));
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn spawn_device_poll(
+        &mut self,
+        host: String,
+        client_id: String,
+        code: DeviceCode,
+        cx: &mut Context<Self>,
+    ) {
+        let http = self.http.clone();
+        let mut interval = code.interval.max(5);
+        let device_code = code.device_code;
+        self._device_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(interval))
+                    .await;
+                let h = http.clone();
+                let poll_host = host.clone();
+                let cid = client_id.clone();
+                let dc = device_code.clone();
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move { auth::poll_github_device_flow(&h, &poll_host, &cid, &dc) })
+                    .await;
+                let done = this
+                    .update(cx, |this, cx| {
+                        if !this.login_open {
+                            return true;
+                        }
+                        match outcome {
+                            Ok(DevicePoll::Pending) => false,
+                            Ok(DevicePoll::SlowDown(next)) => {
+                                interval = next.max(interval + 5);
+                                false
+                            }
+                            Ok(DevicePoll::AccessToken(token)) => {
+                                this.login_device = None;
+                                this.verify_and_sign_in(
+                                    host.clone(),
+                                    ProviderKind::GitHub,
+                                    token,
+                                    cx,
+                                );
+                                true
+                            }
+                            Ok(DevicePoll::Expired) => {
+                                this.login_device = None;
+                                this.login_error =
+                                    Some("Device code expired. Please try again.".to_string());
+                                cx.notify();
+                                true
+                            }
+                            Ok(DevicePoll::Denied) => {
+                                this.login_device = None;
+                                this.login_error = Some("Authorization was cancelled.".to_string());
+                                cx.notify();
+                                true
+                            }
+                            Ok(DevicePoll::Error(msg)) => {
+                                this.login_device = None;
+                                this.login_error = Some(msg);
+                                cx.notify();
+                                true
+                            }
+                            Err(err) => {
+                                this.login_device = None;
+                                this.login_error = Some(err.to_string());
+                                cx.notify();
+                                true
+                            }
+                        }
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn sign_out_host(&mut self, host: String, cx: &mut Context<Self>) {
+        update_settings(cx, |s| {
+            s.tokens.remove(&host);
+        });
+        self.login_note = Some(format!("Signed out of {host}."));
+        self.reconnect_tabs(cx);
+        self.refresh_accounts(cx);
+        cx.notify();
     }
 
     // ---- tabs ----------------------------------------------------------------------------------
@@ -263,7 +739,7 @@ impl AtlasApp {
                 self.active = Some(index);
                 self.url_input.update(cx, |i, cx| i.set_text("", cx));
                 self.persist_tabs(cx);
-                self.focus_content(window, cx);
+                self.focus_handle.focus(window, cx);
             }
             Err(message) => self.home_error = Some(message),
         }
@@ -277,19 +753,9 @@ impl AtlasApp {
                 let handle = self.url_input.focus_handle(cx);
                 handle.focus(window, cx);
             }
-            Some(_) => self.focus_content(window, cx),
+            Some(_) => self.focus_handle.focus(window, cx),
         }
         cx.notify();
-    }
-
-    /// Focuses the active repository view (so its arrow-key navigation receives key events), or
-    /// the root when the home screen is shown.
-    fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let handle = match self.active.and_then(|i| self.tabs.get(i)) {
-            Some(tab) => tab.view.read(cx).focus_handle.clone(),
-            None => self.focus_handle.clone(),
-        };
-        handle.focus(window, cx);
     }
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -326,7 +792,7 @@ impl AtlasApp {
         self.select_tab(active, window, cx);
     }
 
-    // ---- updates -----------------------------------------------------------------------------------
+    // ---- updates -------------------------------------------------------------------------------
 
     fn start_update_loop(&mut self, cx: &mut Context<Self>) {
         if UpdateConfig::from_build().is_none() {
@@ -439,9 +905,10 @@ impl AtlasApp {
         );
     }
 
-    // ---- settings ------------------------------------------------------------------------------------
+    // ---- settings ------------------------------------------------------------------------------
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.login_open = false;
         let settings = cx.global::<SettingsGlobal>().0.clone();
         let github = settings
             .tokens
@@ -478,9 +945,7 @@ impl AtlasApp {
         let host = self.host_input.read(cx).text().trim().to_lowercase();
         let host_token = self.host_token.read(cx).text();
         let kind = self.host_kind;
-        let mut note = String::from(
-            "Saved. Tokens apply to repositories opened from now on (reopen open tabs).",
-        );
+        let mut note = String::from("Saved. Accounts and open repositories have been refreshed.");
         if !host.is_empty() && (host.contains('/') || host.contains(' ')) {
             note = "Host must be a bare host name such as gitlab.example.org.".to_string();
         } else {
@@ -498,14 +963,84 @@ impl AtlasApp {
             });
             self.host_input.update(cx, |i, cx| i.set_text("", cx));
             self.host_token.update(cx, |i, cx| i.set_text("", cx));
+            self.reconnect_tabs(cx);
+            self.refresh_accounts(cx);
         }
         self.settings_note = Some(note);
         cx.notify();
     }
 
-    // ---- rendering ---------------------------------------------------------------------------------------
+    // ---- rendering -----------------------------------------------------------------------------
 
-    fn render_tab_bar(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+    fn render_windows_controls(&self, window: &Window, t: &Theme) -> AnyElement {
+        let hover_bg = t.toolbar_hover;
+        let active_bg = t.selected_row;
+        let text_color = t.text;
+        let close_red: gpui::Hsla = Rgba {
+            r: 232.0 / 255.0,
+            g: 17.0 / 255.0,
+            b: 32.0 / 255.0,
+            a: 1.0,
+        }
+        .into();
+        let caption_btn =
+            |id: &'static str, glyph: &'static str, area: WindowControlArea, is_close: bool| {
+                let mut el = div()
+                    .id(id)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .occlude()
+                    .w(px(44.))
+                    .h_full()
+                    .font_family("Segoe Fluent Icons")
+                    .text_size(px(10.))
+                    .text_color(t.text_secondary)
+                    .window_control_area(area)
+                    .child(glyph);
+                el = if is_close {
+                    el.hover(move |s| s.bg(close_red).text_color(gpui::white()))
+                        .active(move |s| s.bg(close_red.opacity(0.82)).text_color(gpui::white()))
+                } else {
+                    el.hover(move |s| s.bg(hover_bg).text_color(text_color))
+                        .active(move |s| s.bg(active_bg).text_color(text_color))
+                };
+                el
+            };
+        let max_glyph = if window.is_maximized() {
+            "\u{e923}"
+        } else {
+            "\u{e922}"
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h_full()
+            .ml(px(4.))
+            .child(caption_btn(
+                "win-min",
+                "\u{e921}",
+                WindowControlArea::Min,
+                false,
+            ))
+            .child(caption_btn(
+                "win-max",
+                max_glyph,
+                WindowControlArea::Max,
+                false,
+            ))
+            .child(caption_btn(
+                "win-close",
+                "\u{e8bb}",
+                WindowControlArea::Close,
+                true,
+            ))
+            .into_any_element()
+    }
+
+    fn render_tab_bar(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let hover_bg = t.toolbar_hover;
         let text_color = t.text;
         let danger = t.danger;
@@ -516,12 +1051,10 @@ impl AtlasApp {
                 .flex_none()
                 .items_center()
                 .gap(px(6.))
-                .h(px(30.))
-                .px(px(12.))
-                .rounded_t(px(6.))
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
+                .h(px(28.))
+                .px(px(11.))
+                .rounded(px(8.))
+                .border_1()
                 .border_color(if active {
                     t.border
                 } else {
@@ -534,20 +1067,14 @@ impl AtlasApp {
                 } else {
                     FontWeight::NORMAL
                 })
-                .bg(if active { t.app_bg } else { t.panel_bg })
+                .bg(if active {
+                    t.panel_raised
+                } else {
+                    transparent_black()
+                })
+                .when(active, |d| d.shadow_xs())
                 .text_color(if active { t.text } else { t.text_secondary })
                 .overflow_hidden()
-                .when(active, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(2.))
-                            .bg(t.accent),
-                    )
-                })
                 .when(!active, |d| {
                     d.hover(move |s| s.bg(hover_bg).text_color(text_color))
                 })
@@ -555,10 +1082,10 @@ impl AtlasApp {
         let mut tabs_strip = div()
             .id("tabs-scroll")
             .flex()
-            .flex_shrink_1()
+            .flex_shrink(1.)
             .min_w(px(0.))
-            .items_end()
-            .gap(px(2.))
+            .items_center()
+            .gap(px(4.))
             .overflow_x_scroll();
         tabs_strip =
             tabs_strip.child(
@@ -574,7 +1101,7 @@ impl AtlasApp {
             tabs_strip = tabs_strip.child(
                 tab_base(active)
                     .id(("tab", index))
-                    .max_w(px(240.))
+                    .max_w(px(230.))
                     .pr(px(6.))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.select_tab(Some(index), window, cx)
@@ -601,7 +1128,7 @@ impl AtlasApp {
                             .items_center()
                             .justify_center()
                             .size(px(18.))
-                            .rounded(px(4.))
+                            .rounded_full()
                             .text_size(px(13.))
                             .text_color(t.text_secondary)
                             .tooltip(ui::tooltip("Close tab"))
@@ -615,46 +1142,314 @@ impl AtlasApp {
                     ),
             );
         }
-        div()
+
+        // Account pill (signed in with real avatar photo, or crisp Sign in CTA).
+        let account_button: AnyElement = if let Some(primary) = self.accounts.first() {
+            let avatar_img = avatar_cache::get_or_fetch(primary.avatar_url.as_deref(), cx);
+            let initials = primary.initials();
+            let color = ui::author_color(&primary.login, t);
+            let extra = self.accounts.len().saturating_sub(1);
+            let label = if extra > 0 {
+                format!("{} +{extra}", primary.display_handle())
+            } else {
+                primary.display_handle()
+            };
+            let tip = self
+                .accounts
+                .iter()
+                .map(|a| format!("{} ({})", a.display_handle(), a.host))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let hover_bg = t.panel_top;
+            let active_bg = t.selected_row;
+            div()
+                .id("open-account")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .pl(px(5.))
+                .pr(px(10.))
+                .rounded_full()
+                .border_1()
+                .border_color(t.border)
+                .bg(t.panel_raised)
+                .shadow_xs()
+                .cursor_pointer()
+                .tooltip(ui::tooltip(format!("Connected: {tip}")))
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(active_bg))
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.open_login(window, cx)),
+                )
+                .child(ui::user_avatar(avatar_img, initials, color, 18., t))
+                .child(
+                    div()
+                        .max_w(px(130.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text)
+                        .child(label),
+                )
+                .into_any_element()
+        } else {
+            let accent_soft = t.accent_soft;
+            let accent = t.accent;
+            let text_accent = t.text_accent;
+            div()
+                .id("open-login")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .px(px(11.))
+                .rounded_full()
+                .border_1()
+                .border_color(accent.opacity(0.42))
+                .bg(accent_soft)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(text_accent)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .tooltip(ui::tooltip(
+                    "Sign in with GitHub or GitLab to view your private repositories",
+                ))
+                .hover(move |s| s.bg(accent.opacity(0.28)))
+                .active(move |s| s.bg(accent.opacity(0.38)))
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.open_login(window, cx)),
+                )
+                .child(if self.accounts_loading {
+                    "Connecting…"
+                } else {
+                    "Sign in"
+                })
+                .into_any_element()
+        };
+
+        let left_inset = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            78.
+        } else {
+            10.
+        };
+        let right_inset = if cfg!(target_os = "windows") { 0. } else { 10. };
+        let window_active = window.is_window_active();
+        let new_tab_tip = format!("New tab ({})", crate::theme::shortcut("T"));
+        let settings_tip = format!("Settings ({})", crate::theme::shortcut(","));
+        let mut bar = div()
+            .id("native-titlebar")
+            .window_control_area(WindowControlArea::Drag)
             .flex()
             .flex_none()
-            .items_end()
-            .h(px(36.))
-            .px(px(6.))
-            .gap(px(4.))
-            .bg(t.panel_bg)
-            .border_b_1()
-            .border_color(t.border)
+            .items_center()
+            .h(px(42.))
+            .pl(px(left_inset))
+            .pr(px(right_inset))
+            .gap(px(6.))
             .overflow_hidden()
+            .when(!window_active, |d| d.opacity(0.68))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_w(px(0.))
-                    .items_end()
+                    .h_full()
+                    .items_center()
                     .gap(px(4.))
                     .overflow_hidden()
                     .child(tabs_strip)
                     .child(
                         ui::ghost_button("tab-new", "+", t)
-                            .h(px(24.))
-                            .w(px(24.))
+                            .size(px(26.))
                             .px(px(0.))
-                            .mb(px(4.))
-                            .tooltip(ui::tooltip("New tab (Cmd/Ctrl+T)"))
+                            .rounded_full()
+                            .tooltip(ui::tooltip(new_tab_tip))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.select_tab(None, window, cx)
                             })),
+                    )
+                    .child(
+                        div()
+                            .id("titlebar-drag-spacer")
+                            .flex_1()
+                            .min_w(px(16.))
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down_out(cx.listener(|this, _, _, _| {
+                                this.should_move = false;
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.should_move = false;
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.should_move = true;
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, _, window, _| {
+                                if this.should_move {
+                                    this.should_move = false;
+                                    window.start_window_move();
+                                }
+                            }))
+                            .on_click(|event: &ClickEvent, window, _| {
+                                if event.click_count() == 2 {
+                                    if cfg!(target_os = "macos") {
+                                        window.titlebar_double_click();
+                                    } else if !cfg!(target_os = "windows") {
+                                        window.zoom_window();
+                                    }
+                                }
+                            }),
                     ),
             )
+            .child(account_button)
             .child(
                 ui::ghost_button("open-settings", "Settings", t)
-                    .h(px(24.))
-                    .mb(px(4.))
-                    .tooltip(ui::tooltip("Settings (Cmd/Ctrl+,)"))
+                    .h(px(28.))
+                    .tooltip(ui::tooltip(settings_tip))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_settings(window, cx)
                     })),
+            );
+        if cfg!(target_os = "windows") && !window.is_fullscreen() {
+            bar = bar.child(self.render_windows_controls(window, t));
+        }
+        bar.into_any_element()
+    }
+
+    fn render_status_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let hover_bg = t.toolbar_hover;
+        let text_color = t.text;
+        let active_tab_title = self
+            .active
+            .and_then(|i| self.tabs.get(i))
+            .map(|tab| tab.title.clone());
+        let (dot_color, account_label) = if let Some(primary) = self.accounts.first() {
+            let extra = self.accounts.len().saturating_sub(1);
+            let label = if extra > 0 {
+                format!("{} (+{extra})", primary.display_handle())
+            } else {
+                format!("{} · {}", primary.display_handle(), primary.host)
+            };
+            (t.success, label)
+        } else if self.accounts_loading {
+            (t.warning, "Connecting accounts…".to_string())
+        } else {
+            (t.text_disabled, "Public mode · Sign in".to_string())
+        };
+        let is_dark = t.is_dark;
+        let theme_label = if is_dark { "☾ Dark" } else { "☀ Light" };
+        let find_key = crate::theme::shortcut("P");
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .h(px(26.))
+            .px(px(12.))
+            .border_t_1()
+            .border_color(t.border_subtle)
+            .text_size(px(11.))
+            .text_color(t.text_secondary)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("status-account")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(6.))
+                            .h(px(20.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg).text_color(text_color))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_login(window, cx)
+                            }))
+                            .child(div().size(px(7.)).rounded_full().bg(dot_color))
+                            .child(account_label),
+                    )
+                    .when_some(active_tab_title, |d, title| {
+                        d.child(div().text_color(t.text_disabled).child("·")).child(
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_color(t.text_secondary)
+                                .child(title),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(self.active.is_some(), |d| {
+                        d.child(
+                            div()
+                                .id("status-find")
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .px(px(6.))
+                                .h(px(20.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg).text_color(text_color))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    if let Some(view) = this.active_view() {
+                                        view.update(cx, |v, cx| v.open_finder(window, cx));
+                                    }
+                                }))
+                                .child("Find file")
+                                .child(ui::kbd(find_key.clone(), t)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("status-theme")
+                            .flex()
+                            .items_center()
+                            .px(px(7.))
+                            .h(px(20.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .tooltip(ui::tooltip("Switch between Dark and Light appearance"))
+                            .hover(move |s| s.bg(hover_bg).text_color(text_color))
+                            .on_click(cx.listener(move |_this, _: &ClickEvent, _window, cx| {
+                                let next = if is_dark {
+                                    ThemeChoice::Light
+                                } else {
+                                    ThemeChoice::Dark
+                                };
+                                update_settings(cx, |s| s.theme = next);
+                                apply_theme(cx);
+                                cx.refresh_windows();
+                            }))
+                            .child(theme_label),
+                    )
+                    .child(
+                        div()
+                            .text_color(t.text_disabled)
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                    ),
             )
             .into_any_element()
     }
@@ -668,9 +1463,12 @@ impl AtlasApp {
             .flex_none()
             .items_center()
             .gap(px(10.))
-            .h(px(34.))
-            .px(px(12.))
-            .border_b_1()
+            .mx(px(8.))
+            .mb(px(8.))
+            .h(px(36.))
+            .px(px(14.))
+            .rounded(px(10.))
+            .border_1()
             .border_color(t.border)
             .overflow_hidden()
             .text_size(px(12.))
@@ -779,9 +1577,9 @@ impl AtlasApp {
             .flex()
             .items_center()
             .gap(px(8.))
-            .h(px(32.))
-            .px(px(8.))
-            .rounded(px(5.))
+            .h(px(34.))
+            .px(px(10.))
+            .rounded(px(8.))
             .overflow_hidden()
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
@@ -821,8 +1619,8 @@ impl AtlasApp {
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .size(px(20.))
-                        .rounded(px(4.))
+                        .size(px(22.))
+                        .rounded_full()
                         .text_size(px(13.))
                         .text_color(t.text_disabled)
                         .tooltip(ui::tooltip(tooltip_text))
@@ -845,6 +1643,265 @@ impl AtlasApp {
             .into_any_element()
     }
 
+    fn render_my_repos_section(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let now = util::now_epoch();
+        let needle = self.my_repos_filter.read(cx).text().trim().to_lowercase();
+        let total = self.my_repos.len();
+        let private_count = self.my_repos.iter().filter(|r| r.is_private).count();
+        let public_count = total.saturating_sub(private_count);
+
+        let filtered: Vec<&AccountRepo> = self
+            .my_repos
+            .iter()
+            .filter(|repo| match self.my_repos_visibility {
+                RepoVisibility::All => true,
+                RepoVisibility::Private => repo.is_private,
+                RepoVisibility::Public => !repo.is_private,
+            })
+            .filter(|repo| {
+                needle.is_empty()
+                    || repo.full_name.to_lowercase().contains(&needle)
+                    || repo.description.to_lowercase().contains(&needle)
+                    || repo
+                        .language
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&needle)
+            })
+            .collect();
+
+        let vis_pill = |id: &'static str, label: String, mode: RepoVisibility| {
+            let active = self.my_repos_visibility == mode;
+            let hover_bg = t.panel_top;
+            let active_bg = t.selected_row;
+            let text = t.text;
+            let accent = t.accent;
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h(px(24.))
+                .px(px(10.))
+                .rounded_full()
+                .border_1()
+                .border_color(if active { accent } else { t.border })
+                .bg(if active {
+                    t.accent_soft
+                } else {
+                    t.panel_raised
+                })
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if active {
+                    t.text_accent
+                } else {
+                    t.text_secondary
+                })
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .when(!active, |d| {
+                    d.hover(move |s| s.bg(hover_bg).text_color(text))
+                        .active(move |s| s.bg(active_bg))
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.my_repos_visibility = mode;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let mut list = div()
+            .id("my-repos-list")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .max_h(px(340.))
+            .overflow_y_scroll();
+
+        if self.my_repos_loading && self.my_repos.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(20.))
+                    .text_center()
+                    .text_size(px(12.))
+                    .text_color(t.text_secondary)
+                    .child("Loading your repositories…"),
+            );
+        } else if filtered.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(20.))
+                    .text_center()
+                    .text_size(px(12.))
+                    .text_color(t.text_secondary)
+                    .child(if total == 0 {
+                        "No repositories found for this account."
+                    } else {
+                        "No repositories match your filter."
+                    }),
+            );
+        } else {
+            for (ix, repo) in filtered.iter().enumerate() {
+                let url = repo.web_url.clone();
+                let hover = t.hover_row;
+                let selected = t.selected_row;
+                let (host_label, host_bg, host_fg) = match repo.kind {
+                    ProviderKind::GitHub => ("GitHub", t.accent_soft, t.text_accent),
+                    ProviderKind::GitLab => ("GitLab", t.warning.opacity(0.18), t.warning),
+                };
+                list = list.child(
+                    div()
+                        .id(("my-repo", ix))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(38.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .active(move |s| s.bg(selected))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.open_repo(&url, window, cx)
+                        }))
+                        .child(ui::chip(host_label, host_bg, host_fg))
+                        .when(repo.is_private, |d| {
+                            d.child(ui::chip("🔒 Private", t.warning.opacity(0.18), t.warning))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child(repo.full_name.clone()),
+                                )
+                                .when(!repo.description.trim().is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(t.text_secondary)
+                                            .child(repo.description.clone()),
+                                    )
+                                }),
+                        )
+                        .when_some(repo.language.clone(), |d, lang| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_secondary)
+                                    .child(lang),
+                            )
+                        })
+                        .when_some(repo.updated_at, |d, ts| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(62.))
+                                    .text_right()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_disabled)
+                                    .child(util::relative_time(now, ts)),
+                            )
+                        }),
+                );
+            }
+        }
+
+        div()
+            .mt(px(22.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_secondary)
+                            .child(format!(
+                                "YOUR REPOSITORIES ({total} · {private_count} private)"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(vis_pill(
+                                "vis-all",
+                                format!("All ({total})"),
+                                RepoVisibility::All,
+                            ))
+                            .child(vis_pill(
+                                "vis-priv",
+                                format!("Private ({private_count})"),
+                                RepoVisibility::Private,
+                            ))
+                            .child(vis_pill(
+                                "vis-pub",
+                                format!("Public ({public_count})"),
+                                RepoVisibility::Public,
+                            ))
+                            .child(
+                                ui::ghost_button("my-repos-refresh", "Refresh", t)
+                                    .h(px(24.))
+                                    .text_size(px(11.))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                        this.http.clear_cache();
+                                        this.refresh_accounts(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .rounded(px(12.))
+                    .bg(t.panel_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_xs()
+                    .child(self.my_repos_filter.clone())
+                    .when_some(self.my_repos_error.clone(), |d, err| {
+                        d.child(
+                            div()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .bg(t.danger.opacity(0.14))
+                                .text_size(px(11.))
+                                .text_color(t.danger)
+                                .child(err),
+                        )
+                    })
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
     fn render_home(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let settings = &cx.global::<SettingsGlobal>().0;
         let card = || {
@@ -852,11 +1909,12 @@ impl AtlasApp {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .p(px(5.))
-                .rounded(px(8.))
+                .p(px(6.))
+                .rounded(px(12.))
                 .bg(t.panel_bg)
                 .border_1()
-                .border_color(t.border_subtle)
+                .border_color(t.border)
+                .shadow_xs()
         };
         let mut recent = card();
         for (ix, item) in settings.recent.iter().take(10).enumerate() {
@@ -905,7 +1963,7 @@ impl AtlasApp {
         }
         let section = |label: &str| {
             div()
-                .mt(px(20.))
+                .mt(px(22.))
                 .mb(px(6.))
                 .px(px(2.))
                 .text_size(px(11.))
@@ -913,82 +1971,572 @@ impl AtlasApp {
                 .text_color(t.text_secondary)
                 .child(label.to_string())
         };
+
+        let signed_in = !self.accounts.is_empty();
+
         div()
-            .id("home-scroll")
             .flex()
             .flex_1()
             .min_h(px(0.))
-            .justify_center()
+            .mx(px(8.))
+            .mb(px(8.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.app_bg)
+            .shadow_xs()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("home-scroll")
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .justify_center()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .max_w(px(740.))
+                            .px(px(28.))
+                            .py(px(36.))
+                            .child(
+                                div()
+                                    .p(px(20.))
+                                    .rounded(px(14.))
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .bg(linear_gradient(
+                                        160.,
+                                        linear_color_stop(t.glow, 0.),
+                                        linear_color_stop(t.panel_bg, 0.85),
+                                    ))
+                                    .shadow_sm()
+                                    .child(ascii_birds::render_banner(*t))
+                                    .child(
+                                        div()
+                                            .mt(px(14.))
+                                            .text_size(px(24.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.text)
+                                            .child(APP_NAME),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(4.))
+                                            .text_size(px(13.))
+                                            .line_height(px(19.))
+                                            .text_color(t.text_secondary)
+                                            .child("Explore any GitHub or GitLab repository — public or private — without cloning it."),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(16.))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .child(self.url_input.clone()),
+                                            )
+                                            .child(ui::primary_button("home-open", "Open", t).on_click(
+                                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                                    let text = this.url_input.read(cx).text();
+                                                    this.open_repo(&text, window, cx);
+                                                }),
+                                            )),
+                                    )
+                                    .when_some(self.home_error.clone(), |d, message| {
+                                        d.child(
+                                            div()
+                                                .mt(px(10.))
+                                                .px(px(12.))
+                                                .py(px(8.))
+                                                .rounded(px(8.))
+                                                .bg(t.danger.opacity(0.14))
+                                                .border_1()
+                                                .border_color(t.danger.opacity(0.35))
+                                                .text_size(px(12.))
+                                                .line_height(px(17.))
+                                                .text_color(t.danger)
+                                                .child(message),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .mt(px(10.))
+                                            .text_size(px(11.))
+                                            .line_height(px(16.))
+                                            .text_color(t.text_disabled)
+                                            .child("Accepts web URLs (…/tree/branch/path, …/commit/sha, …/pull/1), git@ and ssh:// addresses, `git clone` lines and owner/name."),
+                                    ),
+                            )
+                            .when(!signed_in, |d| {
+                                d.child(
+                                    div()
+                                        .mt(px(16.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(14.))
+                                        .px(px(16.))
+                                        .py(px(14.))
+                                        .rounded(px(12.))
+                                        .bg(t.panel_bg)
+                                        .border_1()
+                                        .border_color(t.accent.opacity(0.35))
+                                        .shadow_xs()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(t.text)
+                                                        .child("Sign in to browse your private repositories"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .text_color(t.text_secondary)
+                                                        .child("Connect GitHub or GitLab (including 1-click import from GitHub CLI) to list and open private repos."),
+                                                ),
+                                        )
+                                        .child(
+                                            ui::primary_button("home-signin", "Sign in", t)
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, window, cx| {
+                                                        this.open_login(window, cx)
+                                                    },
+                                                )),
+                                        ),
+                                )
+                            })
+                            .when(signed_in, |d| {
+                                d.child(self.render_my_repos_section(t, cx))
+                            })
+                            .when(!settings.favorites.is_empty(), |d| {
+                                d.child(section("FAVORITES")).child(favorites)
+                            })
+                            .when(!settings.recent.is_empty(), |d| {
+                                d.child(section("RECENT")).child(recent)
+                            })
+                            .child(section("TRY IT"))
+                            .child(examples),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_login_modal(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let kind = self.login_kind;
+        let provider_name = if kind == ProviderKind::GitHub {
+            "GitHub"
+        } else {
+            "GitLab"
+        };
+        let cli_label = if kind == ProviderKind::GitHub {
+            "Continue with GitHub CLI (gh)"
+        } else {
+            "Continue with GitLab CLI (glab)"
+        };
+        let host_for_url = auth::clean_host(&self.login_host_input.read(cx).text(), kind);
+        let create_url = auth::token_creation_url(&host_for_url, kind);
+        let device_client_id = if kind == ProviderKind::GitHub {
+            auth::github_device_client_id()
+        } else {
+            None
+        };
+
+        let mut connected_cards = div().flex().flex_col().gap(px(6.));
+        for (ix, acc) in self.accounts.iter().enumerate() {
+            let avatar_img = avatar_cache::get_or_fetch(acc.avatar_url.as_deref(), cx);
+            let color = ui::author_color(&acc.login, t);
+            let signout_host = acc.host.clone();
+            connected_cards = connected_cards.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(t.panel_bg)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .overflow_hidden()
+                    .child(ui::user_avatar(avatar_img, acc.initials(), color, 30., t))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(acc.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_secondary)
+                                    .child(format!("{} · {}", acc.display_handle(), acc.host)),
+                            ),
+                    )
+                    .child(ui::chip(acc.kind.label(), t.accent_soft, t.text_accent))
+                    .child(
+                        ui::danger_ghost_button(("acc-signout", ix), "Sign out", t).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.sign_out_host(signout_host.clone(), cx);
+                            }),
+                        ),
+                    ),
+            );
+        }
+
+        let body = div()
+            .id("login-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
             .overflow_y_scroll()
+            .gap(px(14.))
+            .p(px(18.))
+            .when(!self.accounts.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_secondary)
+                                .child("CONNECTED ACCOUNTS"),
+                        )
+                        .child(connected_cards),
+                )
+                .child(ui::separator_h(t))
+            })
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .w_full()
-                    .max_w(px(680.))
-                    .px(px(24.))
-                    .py(px(40.))
+                    .gap(px(10.))
                     .child(
                         div()
-                            .text_size(px(26.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.text)
-                            .child(APP_NAME),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.))
                             .text_size(px(13.))
-                            .line_height(px(19.))
-                            .text_color(t.text_secondary)
-                            .child("Explore any GitHub or GitLab repository without cloning it."),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child("Connect an account"),
                     )
                     .child(
                         div()
-                            .mt(px(20.))
                             .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().flex_1().min_w(px(0.)).child(self.url_input.clone()))
-                            .child(ui::primary_button("home-open", "Open", t).on_click(
-                                cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    let text = this.url_input.read(cx).text();
-                                    this.open_repo(&text, window, cx);
-                                }),
-                            )),
+                            .gap(px(6.))
+                            .child(
+                                ui::toggle_button(
+                                    "login-kind-gh",
+                                    "GitHub",
+                                    kind == ProviderKind::GitHub,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.login_kind = ProviderKind::GitHub;
+                                    this.login_error = None;
+                                    this.login_device = None;
+                                    this._device_poll = None;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                ui::toggle_button(
+                                    "login-kind-gl",
+                                    "GitLab",
+                                    kind == ProviderKind::GitLab,
+                                    t,
+                                )
+                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.login_kind = ProviderKind::GitLab;
+                                    this.login_error = None;
+                                    this.login_device = None;
+                                    this._device_poll = None;
+                                    cx.notify();
+                                })),
+                            ),
                     )
-                    .when_some(self.home_error.clone(), |d, message| {
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(ui::button("login-cli", cli_label, t).on_click(cx.listener(
+                                |this, _: &ClickEvent, _window, cx| this.import_cli_login(cx),
+                            )))
+                            .when_some(device_client_id, |d, cid| {
+                                d.child(
+                                    ui::button("login-device", "Sign in with Browser Code", t)
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _window, cx| {
+                                                this.start_device_login(cid.clone(), cx);
+                                            },
+                                        )),
+                                )
+                            }),
+                    )
+                    .when_some(self.login_device.clone(), |d, code| {
+                        let uri = code.verification_uri.clone();
+                        let user_code = code.user_code.clone();
                         d.child(
                             div()
-                                .mt(px(10.))
-                                .px(px(10.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .p(px(12.))
+                                .rounded(px(10.))
+                                .bg(t.accent_soft)
+                                .border_1()
+                                .border_color(t.accent.opacity(0.4))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(t.text)
+                                        .child("Code copied to clipboard — enter it in your browser:"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .font_family(crate::theme::mono_font())
+                                                .text_size(px(20.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.text)
+                                                .child(user_code),
+                                        )
+                                        .child(
+                                            ui::button("login-device-open", "Open browser ↗", t)
+                                                .on_click(cx.listener(
+                                                    move |_this, _: &ClickEvent, _window, cx| {
+                                                        cx.open_url(&uri);
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .p(px(12.))
+                            .rounded(px(10.))
+                            .bg(t.panel_bg)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(12.))
+                                            .text_color(t.text_secondary)
+                                            .child(format!(
+                                                "Or authorize in your browser with pre-filled scopes ({provider_name}):"
+                                            )),
+                                    )
+                                    .child(
+                                        ui::button(
+                                            "login-open-browser",
+                                            format!("Open {provider_name} ↗"),
+                                            t,
+                                        )
+                                        .on_click(cx.listener(
+                                            move |_this, _: &ClickEvent, _window, cx| {
+                                                cx.open_url(&create_url);
+                                            },
+                                        )),
+                                    ),
+                            )
+                            .child(self.login_host_input.clone())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(self.login_token_input.clone()),
+                                    )
+                                    .child(
+                                        ui::primary_button(
+                                            "login-submit",
+                                            if self.login_busy {
+                                                "Verifying…"
+                                            } else {
+                                                "Sign in"
+                                            },
+                                            t,
+                                        )
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, _window, cx| {
+                                                this.submit_login_token(cx)
+                                            },
+                                        )),
+                                    ),
+                            ),
+                    )
+                    .when_some(self.login_error.clone(), |d, err| {
+                        d.child(
+                            div()
+                                .px(px(12.))
                                 .py(px(8.))
-                                .rounded(px(6.))
+                                .rounded(px(8.))
                                 .bg(t.danger.opacity(0.14))
                                 .border_1()
                                 .border_color(t.danger.opacity(0.35))
                                 .text_size(px(12.))
                                 .line_height(px(17.))
                                 .text_color(t.danger)
-                                .child(message),
+                                .child(err),
                         )
                     })
+                    .when_some(self.login_note.clone(), |d, note| {
+                        d.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .bg(t.success.opacity(0.15))
+                                .border_1()
+                                .border_color(t.success.opacity(0.35))
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(t.text)
+                                .child(note),
+                        )
+                    }),
+            );
+
+        div()
+            .id("login-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .justify_center()
+            .items_center()
+            .p(px(24.))
+            .bg(t.overlay)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_login(window, cx)),
+            )
+            .child(
+                div()
+                    .id("login-box")
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(580.))
+                    .max_h_full()
+                    .overflow_hidden()
+                    .rounded(px(14.))
+                    .bg(t.panel_raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .mt(px(8.))
-                            .text_size(px(11.))
-                            .line_height(px(16.))
-                            .text_color(t.text_disabled)
-                            .child("Accepts web URLs (…/tree/branch/path, …/commit/sha, …/pull/1), git@ and ssh:// addresses, `git clone` lines and owner/name."),
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_between()
+                            .px(px(18.))
+                            .py(px(14.))
+                            .border_b_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child("Accounts & Private Repositories"),
+                            )
+                            .child(
+                                ui::ghost_button("login-x", "×", t)
+                                    .size(px(26.))
+                                    .px(px(0.))
+                                    .rounded_full()
+                                    .text_size(px(15.))
+                                    .tooltip(ui::tooltip("Close (Esc)"))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.close_login(window, cx)
+                                    })),
+                            ),
                     )
-                    .when(!settings.favorites.is_empty(), |d| {
-                        d.child(section("FAVORITES")).child(favorites)
-                    })
-                    .when(!settings.recent.is_empty(), |d| {
-                        d.child(section("RECENT")).child(recent)
-                    })
-                    .child(section("TRY IT"))
-                    .child(examples),
+                    .child(body)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(18.))
+                            .py(px(12.))
+                            .border_t_1()
+                            .border_color(t.border_subtle)
+                            .bg(t.panel_bg)
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.text_disabled)
+                                    .child("Tokens are stored locally with 0600 permissions."),
+                            )
+                            .child(ui::button("login-done", "Done", t).on_click(cx.listener(
+                                |this, _: &ClickEvent, window, cx| this.close_login(window, cx),
+                            ))),
+                    )
+                    .with_animation(
+                        "login-modal-enter",
+                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                        |modal, delta| {
+                            modal
+                                .opacity(0.2 + 0.8 * delta)
+                                .mt(px((1.0 - delta) * 12.0))
+                        },
+                    ),
             )
             .into_any_element()
     }
@@ -1134,7 +2682,7 @@ impl AtlasApp {
                     .gap(px(8.))
                     .px(px(10.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(8.))
                     .bg(t.panel_bg)
                     .border_1()
                     .border_color(t.border_subtle)
@@ -1151,12 +2699,13 @@ impl AtlasApp {
                     .child(ui::chip(host.kind.label(), t.panel_top, t.text_secondary))
                     .child(
                         ui::danger_ghost_button(("host-remove", ix), "Remove", t).on_click(
-                            cx.listener(move |_this, _: &ClickEvent, _window, cx| {
+                            cx.listener(move |this, _: &ClickEvent, _window, cx| {
                                 let name = name.clone();
                                 update_settings(cx, |s| {
                                     s.hosts.retain(|h| h.host != name);
                                     s.tokens.remove(&name);
                                 });
+                                this.refresh_accounts(cx);
                             }),
                         ),
                     ),
@@ -1188,7 +2737,7 @@ impl AtlasApp {
                     .text_size(px(11.))
                     .line_height(px(16.))
                     .text_color(t.text_secondary)
-                    .child("Optional. Needed for private repositories and higher API limits (GitHub: fine-grained token with read-only Contents, Metadata, Pull requests, Issues; GitLab: read_api). Stored locally in settings.json; GITHUB_TOKEN / GITLAB_TOKEN environment variables are also honored."),
+                    .child("Optional. Needed for private repositories and higher API limits (GitHub: `repo` + `read:user`; GitLab: `read_api`). Stored locally in settings.json; GITHUB_TOKEN / GITLAB_TOKEN environment variables are also honored."),
             )
             .child(self.setting_row(
                 "github.com",
@@ -1224,9 +2773,9 @@ impl AtlasApp {
                 let is_error = note.starts_with("Host must");
                 d.child(
                     div()
-                        .px(px(10.))
+                        .px(px(12.))
                         .py(px(8.))
-                        .rounded(px(6.))
+                        .rounded(px(8.))
                         .bg(if is_error {
                             t.danger.opacity(0.14)
                         } else {
@@ -1269,7 +2818,7 @@ impl AtlasApp {
                     .max_w(px(620.))
                     .max_h_full()
                     .overflow_hidden()
-                    .rounded(px(10.))
+                    .rounded(px(14.))
                     .bg(t.panel_raised)
                     .border_1()
                     .border_color(t.border)
@@ -1282,7 +2831,7 @@ impl AtlasApp {
                             .items_center()
                             .justify_between()
                             .px(px(18.))
-                            .py(px(12.))
+                            .py(px(14.))
                             .border_b_1()
                             .border_color(t.border_subtle)
                             .child(
@@ -1296,6 +2845,7 @@ impl AtlasApp {
                                 ui::ghost_button("settings-x", "×", t)
                                     .size(px(26.))
                                     .px(px(0.))
+                                    .rounded_full()
                                     .text_size(px(15.))
                                     .tooltip(ui::tooltip("Close (Esc)"))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1318,7 +2868,7 @@ impl AtlasApp {
                             .bg(t.panel_bg)
                             .child(
                                 ui::button("settings-close", "Close", t)
-                                    .h(px(28.))
+                                    .h(px(30.))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.close_settings(window, cx)
                                     })),
@@ -1328,6 +2878,15 @@ impl AtlasApp {
                                     this.save_settings(cx)
                                 }),
                             )),
+                    )
+                    .with_animation(
+                        "settings-modal-enter",
+                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                        |modal, delta| {
+                            modal
+                                .opacity(0.2 + 0.8 * delta)
+                                .mt(px((1.0 - delta) * 12.0))
+                        },
                     ),
             )
             .into_any_element()
@@ -1351,22 +2910,37 @@ impl Render for AtlasApp {
             window.set_window_title(&title);
             self.last_title = title;
         }
-        let content = match self.active_view() {
-            Some(view) => div()
-                .flex()
-                .flex_1()
-                .min_h(px(0.))
-                .child(view)
-                .into_any_element(),
-            None => self.render_home(&t, cx),
-        };
+        let tab_anim_key = self.active.map(|i| i + 1).unwrap_or(0);
+        let content = div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .child(match self.active_view() {
+                Some(view) => div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(view)
+                    .into_any_element(),
+                None => self.render_home(&t, cx),
+            })
+            .with_animation(
+                ("tab-view", tab_anim_key),
+                Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(0.65 + 0.35 * delta),
+            )
+            .into_any_element();
         div()
             .id("atlas-root")
             .key_context("AtlasApp")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.settings_open && event.keystroke.key.as_str() == "escape" {
-                    this.close_settings(window, cx);
+                if event.keystroke.key.as_str() == "escape" {
+                    if this.login_open {
+                        this.close_login(window, cx);
+                    } else if this.settings_open {
+                        this.close_settings(window, cx);
+                    }
                 }
             }))
             .on_action(
@@ -1384,6 +2958,7 @@ impl Render for AtlasApp {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &OpenLogin, window, cx| this.open_login(window, cx)))
             .on_action(
                 cx.listener(|this, _: &CheckUpdates, _window, cx| this.check_updates(true, cx)),
             )
@@ -1407,14 +2982,19 @@ impl Render for AtlasApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(t.app_bg)
+            .bg(t.window_bg)
+            .font_family(crate::theme::ui_font())
             .text_color(t.text_normal)
             .text_size(px(13.))
-            .child(self.render_tab_bar(&t, cx))
+            .child(self.render_tab_bar(&t, window, cx))
             .when_some(self.render_update_banner(&t, cx), |d, banner| {
                 d.child(banner)
             })
             .child(content)
+            .child(self.render_status_bar(&t, cx))
+            .when(self.login_open, |d| {
+                d.child(self.render_login_modal(&t, cx))
+            })
             .when(self.settings_open, |d| {
                 d.child(self.render_settings(&t, cx))
             })

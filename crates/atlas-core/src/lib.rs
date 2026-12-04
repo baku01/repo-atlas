@@ -6,6 +6,7 @@
 //! * [`diff`], [`highlight`], [`fuzzy`] – presentation helpers
 //! * [`settings`], [`update`] – configuration and self-update from GitHub Releases
 
+pub mod auth;
 pub mod diff;
 pub mod error;
 pub mod fuzzy;

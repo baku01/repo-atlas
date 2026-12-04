@@ -171,6 +171,8 @@ pub struct DiffCell {
     pub kind: LineKind,
     pub number: Option<u32>,
     pub text: String,
+    /// Syntax-highlighted runs covering `text` (Zed-style diff highlighting).
+    pub spans: Vec<Span>,
     /// Byte range inside `text` that differs from the paired line.
     pub mark: Option<std::ops::Range<usize>>,
 }
@@ -180,6 +182,7 @@ pub struct DiffState {
     pub change: FileChange,
     pub unified: Vec<DiffRow>,
     pub split: Vec<DiffRow>,
+    pub dark: bool,
     pub scroll: UniformListScrollHandle,
 }
 
@@ -346,6 +349,16 @@ impl RepoView {
 
     pub fn url(&self) -> String {
         self.repo.web_url()
+    }
+
+    pub fn reconnect(
+        &mut self,
+        token: Option<String>,
+        http: Arc<atlas_core::http::Http>,
+        cx: &mut Context<Self>,
+    ) {
+        self.provider = atlas_core::provider::connect(self.repo.clone(), token, http);
+        self.start(cx);
     }
 
     pub fn is_gitlab(&self) -> bool {
@@ -752,20 +765,42 @@ impl RepoView {
             Some(old) if old != &change.path => format!("{old} → {}", change.path),
             _ => change.path.clone(),
         };
+        let dark = cx.global::<Theme>().is_dark;
         let parsed = change
             .patch
             .as_deref()
             .map(diff::parse_patch)
             .unwrap_or_default();
-        let (unified, split) = build_diff_rows(&parsed);
+        let (unified, split) = build_diff_rows(&change.path, &parsed, dark);
         self.diff = Some(DiffState {
             title,
             change,
             unified,
             split,
+            dark,
             scroll: UniformListScrollHandle::new(),
         });
         cx.notify();
+    }
+
+    /// Re-highlights the currently open diff when the user switches Dark / Light theme.
+    pub fn sync_diff_theme(&mut self, dark: bool) {
+        let Some(state) = &mut self.diff else {
+            return;
+        };
+        if state.dark == dark {
+            return;
+        }
+        let parsed = state
+            .change
+            .patch
+            .as_deref()
+            .map(diff::parse_patch)
+            .unwrap_or_default();
+        let (unified, split) = build_diff_rows(&state.change.path, &parsed, dark);
+        state.unified = unified;
+        state.split = split;
+        state.dark = dark;
     }
 
     pub fn close_diff(&mut self, cx: &mut Context<Self>) {
@@ -1161,18 +1196,51 @@ fn build_open_file(path: &str, content: FileContent, dark: bool) -> OpenFile {
     }
 }
 
-fn cell(line: &DiffLine, number: Option<u32>) -> DiffCell {
+fn cell(line: &DiffLine, number: Option<u32>, spans: Vec<Span>) -> DiffCell {
     DiffCell {
         kind: line.kind,
         number,
         text: line.text.replace('\t', "    "),
+        spans,
         mark: None,
     }
 }
 
-/// Builds both presentations (unified and side-by-side) of a parsed patch, with inline
-/// change marks for paired deleted/added lines.
-pub fn build_diff_rows(parsed: &ParsedPatch) -> (Vec<DiffRow>, Vec<DiffRow>) {
+/// Builds both presentations (unified and side-by-side) of a parsed patch, with syntax
+/// highlighting for old/new code streams (Zed-style) and inline change marks for paired lines.
+pub fn build_diff_rows(
+    path: &str,
+    parsed: &ParsedPatch,
+    dark: bool,
+) -> (Vec<DiffRow>, Vec<DiffRow>) {
+    // Highlight the old (Context + Del) and new (Context + Add) streams independently so
+    // multi-line comments and strings maintain proper syntax state across lines.
+    let mut old_source = String::new();
+    let mut new_source = String::new();
+    for hunk in &parsed.hunks {
+        for line in &hunk.lines {
+            match line.kind {
+                LineKind::Context => {
+                    old_source.push_str(&line.text);
+                    old_source.push('\n');
+                    new_source.push_str(&line.text);
+                    new_source.push('\n');
+                }
+                LineKind::Del => {
+                    old_source.push_str(&line.text);
+                    old_source.push('\n');
+                }
+                LineKind::Add => {
+                    new_source.push_str(&line.text);
+                    new_source.push('\n');
+                }
+                LineKind::Note => {}
+            }
+        }
+    }
+    let mut old_spans = highlight::highlight(path, &old_source, dark).into_iter();
+    let mut new_spans = highlight::highlight(path, &new_source, dark).into_iter();
+
     let mut unified: Vec<DiffRow> = Vec::new();
     let mut split: Vec<DiffRow> = Vec::new();
     for hunk in &parsed.hunks {
@@ -1188,8 +1256,8 @@ pub fn build_diff_rows(parsed: &ParsedPatch) -> (Vec<DiffRow>, Vec<DiffRow>) {
             let line = &hunk.lines[index];
             match line.kind {
                 LineKind::Context => {
-                    let left = cell(line, line.old_no);
-                    let right = cell(line, line.new_no);
+                    let left = cell(line, line.old_no, old_spans.next().unwrap_or_default());
+                    let right = cell(line, line.new_no, new_spans.next().unwrap_or_default());
                     unified.push(DiffRow {
                         header: None,
                         left: None,
@@ -1206,7 +1274,7 @@ pub fn build_diff_rows(parsed: &ParsedPatch) -> (Vec<DiffRow>, Vec<DiffRow>) {
                     index += 1;
                 }
                 LineKind::Note => {
-                    let note = cell(line, None);
+                    let note = cell(line, None, Vec::new());
                     unified.push(DiffRow {
                         header: None,
                         left: None,
@@ -1224,12 +1292,12 @@ pub fn build_diff_rows(parsed: &ParsedPatch) -> (Vec<DiffRow>, Vec<DiffRow>) {
                     let mut adds: Vec<DiffCell> = Vec::new();
                     while index < hunk.lines.len() && hunk.lines[index].kind == LineKind::Del {
                         let l = &hunk.lines[index];
-                        dels.push(cell(l, l.old_no));
+                        dels.push(cell(l, l.old_no, old_spans.next().unwrap_or_default()));
                         index += 1;
                     }
                     while index < hunk.lines.len() && hunk.lines[index].kind == LineKind::Add {
                         let l = &hunk.lines[index];
-                        adds.push(cell(l, l.new_no));
+                        adds.push(cell(l, l.new_no, new_spans.next().unwrap_or_default()));
                         index += 1;
                     }
                     for i in 0..dels.len().min(adds.len()) {
@@ -1278,7 +1346,7 @@ mod tests {
     #[test]
     fn unified_and_split_rows_have_expected_shape() {
         let parsed = diff::parse_patch(PATCH);
-        let (unified, split) = build_diff_rows(&parsed);
+        let (unified, split) = build_diff_rows("demo.rs", &parsed, true);
         // header + context + del + add + context
         assert_eq!(unified.len(), 5);
         // header + context + paired change + context
@@ -1286,6 +1354,8 @@ mod tests {
         let paired = &split[2];
         assert!(paired.left.as_ref().unwrap().mark.is_some());
         assert!(paired.right.as_ref().unwrap().mark.is_some());
+        assert!(paired.left.as_ref().unwrap().spans.len() > 1);
+        assert!(paired.right.as_ref().unwrap().spans.len() > 1);
         assert_eq!(unified[2].left.as_ref().unwrap().text, "let a = 1;");
         assert_eq!(unified[3].right.as_ref().unwrap().number, Some(2));
     }
@@ -1293,7 +1363,7 @@ mod tests {
     #[test]
     fn completely_different_lines_are_not_marked() {
         let parsed = diff::parse_patch("@@ -1 +1 @@\n-abc\n+xyz");
-        let (_, split) = build_diff_rows(&parsed);
+        let (_, split) = build_diff_rows("demo.txt", &parsed, true);
         assert!(split[1].left.as_ref().unwrap().mark.is_none());
     }
 

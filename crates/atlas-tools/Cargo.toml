@@ -13,4 +13,4 @@ path = "src/main.rs"
 
 [dependencies]
 atlas-core = { path = "../atlas-core" }
-ed25519-dalek = "2.2"
+ed25519-dalek = "3.0"
