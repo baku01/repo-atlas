@@ -16,5 +16,6 @@ ureq = "2.12"
 sha2 = "0.10"
 ed25519-dalek = "3.0"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["gif"] }
 syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }

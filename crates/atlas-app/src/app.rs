@@ -3,8 +3,9 @@
 //! and auto-update banner.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use atlas_core::ascii_cinema::{self, AsciiScene};
 use atlas_core::auth::{self, AccountProfile, AccountRepo, DeviceCode, DevicePoll};
 use atlas_core::http::Http;
 use atlas_core::provider;
@@ -148,6 +149,12 @@ pub struct AtlasApp {
     host_token: Entity<TextInput>,
     host_kind: ProviderKind,
     settings_note: Option<String>,
+    // Dynamic API ASCII cinema hero
+    ascii_scene: Option<Arc<AsciiScene>>,
+    ascii_seq: usize,
+    ascii_loading: bool,
+    ascii_seed: u64,
+    _ascii_task: Option<gpui::Task<()>>,
     // Updates
     update: UpdateState,
     update_hidden: bool,
@@ -292,6 +299,14 @@ impl AtlasApp {
             host_token,
             host_kind: ProviderKind::GitLab,
             settings_note: None,
+            ascii_scene: None,
+            ascii_seq: 0,
+            ascii_loading: false,
+            ascii_seed: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x42A1_5EED),
+            _ascii_task: None,
             update: UpdateState::Idle,
             update_hidden: false,
             last_title: String::new(),
@@ -307,6 +322,7 @@ impl AtlasApp {
             app.active = Some(0);
         }
         app.refresh_accounts(cx);
+        app.load_next_ascii_scene(cx);
         app.start_update_loop(cx);
         let handle = app.url_input.focus_handle(cx);
         if app.tabs.is_empty() {
@@ -315,6 +331,29 @@ impl AtlasApp {
             app.focus_handle.focus(window, cx);
         }
         app
+    }
+
+    // ---- dynamic ASCII cinema ------------------------------------------------------------------
+
+    fn load_next_ascii_scene(&mut self, cx: &mut Context<Self>) {
+        self.ascii_loading = true;
+        self.ascii_seed = self.ascii_seed.wrapping_add(1);
+        let seed = self.ascii_seed;
+        let http = Arc::clone(&self.http);
+        let task = run_async(
+            cx,
+            move || ascii_cinema::fetch_random_scene(&http, seed),
+            |this, result, cx| {
+                this.ascii_loading = false;
+                if let Ok(scene) = result {
+                    this.ascii_seq = this.ascii_seq.wrapping_add(1);
+                    this.ascii_scene = Some(Arc::new(scene));
+                }
+                cx.notify();
+            },
+        );
+        self._ascii_task = Some(task);
+        cx.notify();
     }
 
     // ---- accounts & private repositories -------------------------------------------------------
@@ -2048,7 +2087,55 @@ impl AtlasApp {
                                         linear_color_stop(t.panel_bg, 0.85),
                                     ))
                                     .shadow_sm()
-                                    .child(ascii_birds::render_banner(*t))
+                                    .child(ascii_birds::render_cinema_banner(
+                                        self.ascii_scene.clone(),
+                                        self.ascii_seq,
+                                        self.ascii_loading,
+                                        *t,
+                                        div()
+                                            .id("ascii-next-scene")
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .h(px(22.))
+                                            .px(px(8.))
+                                            .rounded_full()
+                                            .bg(if t.is_dark {
+                                                t.panel_bg.opacity(0.86)
+                                            } else {
+                                                t.panel_raised.opacity(0.9)
+                                            })
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .text_size(px(10.5))
+                                            .text_color(t.text_secondary)
+                                            .cursor_pointer()
+                                            .tooltip(ui::tooltip(
+                                                "Load another iconic movie, series or anime ASCII scene",
+                                            ))
+                                            .hover({
+                                                let hover_bg = t.panel_top;
+                                                let hover_fg = t.text;
+                                                move |s| s.bg(hover_bg).text_color(hover_fg)
+                                            })
+                                            .child(file_icons::ui_icon(
+                                                "rotate_cw",
+                                                11.,
+                                                t.text_secondary,
+                                            ))
+                                            .child(if self.ascii_loading {
+                                                "Loading…"
+                                            } else {
+                                                "Next scene"
+                                            })
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _window, cx| {
+                                                    this.load_next_ascii_scene(cx);
+                                                },
+                                            ))
+                                            .into_any_element(),
+                                    ))
                                     .child(
                                         div()
                                             .mt(px(14.))

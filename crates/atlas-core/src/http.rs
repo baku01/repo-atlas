@@ -133,6 +133,40 @@ impl Http {
         cache.bytes = 0;
     }
 
+    /// Uncached GET with an explicit maximum response byte limit (used for dynamic media / GIFs).
+    pub fn get_uncached_limited(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_bytes: u64,
+    ) -> Result<Response> {
+        let mut request = self.agent.get(url);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+        match request.call() {
+            Ok(response) => {
+                let status = response.status();
+                let headers = collect_headers(&response);
+                let mut body = Vec::new();
+                response
+                    .into_reader()
+                    .take(max_bytes.min(MAX_BODY_BYTES))
+                    .read_to_end(&mut body)
+                    .map_err(|e| Error::Network(e.to_string()))?;
+                Ok(Response {
+                    status,
+                    headers,
+                    body,
+                })
+            }
+            Err(ureq::Error::Status(code, response)) => {
+                Err(self.map_status_error(code, response, url))
+            }
+            Err(ureq::Error::Transport(transport)) => Err(Error::Network(transport.to_string())),
+        }
+    }
+
     /// POST with `application/x-www-form-urlencoded` body (used by OAuth device flow).
     pub fn post_form(
         &self,
