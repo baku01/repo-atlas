@@ -18,6 +18,17 @@ macro_rules! icon_assets {
     };
 }
 
+macro_rules! ui_icon_assets {
+    ($($name:literal),* $(,)?) => {
+        const UI_ICON_TABLE: &[(&str, &[u8])] = &[
+            $((
+                concat!("ui_icons/", $name, ".svg"),
+                include_bytes!(concat!("../../../assets/ui_icons/", $name, ".svg")),
+            )),*
+        ];
+    };
+}
+
 icon_assets!(
     "archive",
     "astro",
@@ -26,6 +37,7 @@ icon_assets!(
     "bun",
     "c",
     "chevron_down",
+    "chevron_left",
     "chevron_right",
     "code",
     "coffeescript",
@@ -96,12 +108,33 @@ icon_assets!(
     "zig",
 );
 
+ui_icon_assets!(
+    "arrow_up_right",
+    "check",
+    "close",
+    "git_branch",
+    "github",
+    "lock_outlined",
+    "magnifying_glass",
+    "moon",
+    "plus",
+    "pull_request",
+    "rotate_cw",
+    "settings",
+    "star",
+    "star_filled",
+    "sun",
+    "tag",
+    "warning",
+);
+
 pub struct AtlasAssets;
 
 impl AssetSource for AtlasAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         Ok(ICON_TABLE
             .iter()
+            .chain(UI_ICON_TABLE.iter())
             .find(|(key, _)| *key == path)
             .map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }
@@ -109,6 +142,7 @@ impl AssetSource for AtlasAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         Ok(ICON_TABLE
             .iter()
+            .chain(UI_ICON_TABLE.iter())
             .filter(|(key, _)| key.starts_with(path))
             .map(|(key, _)| SharedString::from(*key))
             .collect())
@@ -119,11 +153,20 @@ fn c(hex: u32) -> Hsla {
     rgba(hex).into()
 }
 
-/// Renders an embedded Zed SVG icon at `size` tinted in `color`.
+/// Renders an embedded Zed file SVG icon at `size` tinted in `color`.
 pub fn render_svg(name: &str, size: Pixels, color: Hsla) -> Svg {
     svg()
         .path(SharedString::from(format!("file_icons/{name}.svg")))
         .size(size)
+        .flex_none()
+        .text_color(color)
+}
+
+/// Renders an embedded Zed UI SVG icon (`assets/ui_icons/<name>.svg`) at `size` tinted in `color`.
+pub fn ui_icon(name: &str, size: f32, color: Hsla) -> Svg {
+    svg()
+        .path(SharedString::from(format!("ui_icons/{name}.svg")))
+        .size(px(size))
         .flex_none()
         .text_color(color)
 }
@@ -348,6 +391,11 @@ mod tests {
         assert!(assets.load("file_icons/rust.svg").unwrap().is_some());
         assert!(assets.load("file_icons/folder.svg").unwrap().is_some());
         assert!(assets.load("file_icons/folder_open.svg").unwrap().is_some());
+        assert!(assets.load("ui_icons/lock_outlined.svg").unwrap().is_some());
+        assert!(assets.load("ui_icons/star_filled.svg").unwrap().is_some());
+        assert!(assets.load("ui_icons/sun.svg").unwrap().is_some());
+        assert!(assets.load("ui_icons/moon.svg").unwrap().is_some());
+        assert!(assets.load("ui_icons/tag.svg").unwrap().is_some());
         assert!(assets.load("file_icons/missing.svg").unwrap().is_none());
     }
 }

@@ -21,6 +21,7 @@ use gpui::{
 
 use crate::ascii_birds;
 use crate::avatar_cache;
+use crate::file_icons;
 use crate::repo::RepoView;
 use crate::settings_global::{SettingsGlobal, update_settings};
 use crate::task::run_async;
@@ -1134,7 +1135,7 @@ impl AtlasApp {
                             .tooltip(ui::tooltip("Close tab"))
                             .hover(move |s| s.bg(danger.opacity(0.2)).text_color(danger))
                             .active(move |s| s.bg(danger.opacity(0.3)).text_color(danger))
-                            .child("×")
+                            .child(file_icons::ui_icon("close", 11., t.text_secondary))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(index, window, cx);
@@ -1263,11 +1264,12 @@ impl AtlasApp {
                     .overflow_hidden()
                     .child(tabs_strip)
                     .child(
-                        ui::ghost_button("tab-new", "+", t)
+                        ui::ghost_button("tab-new", "", t)
                             .size(px(26.))
                             .px(px(0.))
                             .rounded_full()
                             .tooltip(ui::tooltip(new_tab_tip))
+                            .child(file_icons::ui_icon("plus", 13., t.text_secondary))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.select_tab(None, window, cx)
                             })),
@@ -1347,7 +1349,8 @@ impl AtlasApp {
             (t.text_disabled, "Public mode · Sign in".to_string())
         };
         let is_dark = t.is_dark;
-        let theme_label = if is_dark { "☾ Dark" } else { "☀ Light" };
+        let theme_icon = if is_dark { "moon" } else { "sun" };
+        let theme_label = if is_dark { "Dark" } else { "Light" };
         let find_key = crate::theme::shortcut("P");
         div()
             .flex()
@@ -1427,6 +1430,7 @@ impl AtlasApp {
                             .id("status-theme")
                             .flex()
                             .items_center()
+                            .gap(px(5.))
                             .px(px(7.))
                             .h(px(20.))
                             .rounded(px(6.))
@@ -1443,6 +1447,7 @@ impl AtlasApp {
                                 apply_theme(cx);
                                 cx.refresh_windows();
                             }))
+                            .child(file_icons::ui_icon(theme_icon, 12., t.text_secondary))
                             .child(theme_label),
                     )
                     .child(
@@ -1626,7 +1631,7 @@ impl AtlasApp {
                         .tooltip(ui::tooltip(tooltip_text))
                         .hover(move |s| s.bg(danger.opacity(0.18)).text_color(danger))
                         .active(move |s| s.bg(danger.opacity(0.28)).text_color(danger))
-                        .child("×")
+                        .child(file_icons::ui_icon("close", 11., t.text_disabled))
                         .on_click(cx.listener(move |_this, _: &ClickEvent, _window, cx| {
                             cx.stop_propagation();
                             let target = remove_url.clone();
@@ -1713,17 +1718,13 @@ impl AtlasApp {
                 .child(label)
         };
 
-        let mut list = div()
-            .id("my-repos-list")
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .max_h(px(340.))
-            .overflow_y_scroll();
+        let mut rows_col = div().flex().flex_col().w_full().gap(px(2.));
 
         if self.my_repos_loading && self.my_repos.is_empty() {
-            list = list.child(
+            rows_col = rows_col.child(
                 div()
+                    .flex_none()
+                    .w_full()
                     .py(px(20.))
                     .text_center()
                     .text_size(px(12.))
@@ -1731,8 +1732,10 @@ impl AtlasApp {
                     .child("Loading your repositories…"),
             );
         } else if filtered.is_empty() {
-            list = list.child(
+            rows_col = rows_col.child(
                 div()
+                    .flex_none()
+                    .w_full()
                     .py(px(20.))
                     .text_center()
                     .text_size(px(12.))
@@ -1752,13 +1755,16 @@ impl AtlasApp {
                     ProviderKind::GitHub => ("GitHub", t.accent_soft, t.text_accent),
                     ProviderKind::GitLab => ("GitLab", t.warning.opacity(0.18), t.warning),
                 };
-                list = list.child(
+                rows_col = rows_col.child(
                     div()
                         .id(("my-repo", ix))
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap(px(8.))
-                        .h(px(38.))
+                        .w_full()
+                        .h(px(44.))
+                        .min_h(px(44.))
                         .px(px(10.))
                         .rounded(px(8.))
                         .overflow_hidden()
@@ -1770,7 +1776,22 @@ impl AtlasApp {
                         }))
                         .child(ui::chip(host_label, host_bg, host_fg))
                         .when(repo.is_private, |d| {
-                            d.child(ui::chip("🔒 Private", t.warning.opacity(0.18), t.warning))
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .px(px(7.))
+                                    .h(px(18.))
+                                    .rounded_full()
+                                    .bg(t.warning.opacity(0.18))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.warning)
+                                    .child(file_icons::ui_icon("lock_outlined", 10., t.warning))
+                                    .child("Private"),
+                            )
                         })
                         .child(
                             div()
@@ -1783,6 +1804,7 @@ impl AtlasApp {
                                     div()
                                         .truncate()
                                         .text_size(px(12.))
+                                        .line_height(px(16.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.text)
                                         .child(repo.full_name.clone()),
@@ -1792,6 +1814,7 @@ impl AtlasApp {
                                         div()
                                             .truncate()
                                             .text_size(px(11.))
+                                            .line_height(px(15.))
                                             .text_color(t.text_secondary)
                                             .child(repo.description.clone()),
                                     )
@@ -1820,6 +1843,12 @@ impl AtlasApp {
                 );
             }
         }
+        let list = div()
+            .id("my-repos-list")
+            .w_full()
+            .max_h(px(360.))
+            .overflow_y_scroll()
+            .child(rows_col);
 
         div()
             .mt(px(22.))
@@ -1976,7 +2005,9 @@ impl AtlasApp {
 
         div()
             .flex()
+            .flex_col()
             .flex_1()
+            .min_w(px(0.))
             .min_h(px(0.))
             .mx(px(8.))
             .mb(px(8.))
@@ -1989,20 +2020,22 @@ impl AtlasApp {
             .child(
                 div()
                     .id("home-scroll")
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .justify_center()
+                    .size_full()
                     .overflow_y_scroll()
                     .child(
                         div()
                             .flex()
                             .flex_col()
+                            .items_center()
                             .w_full()
-                            .max_w(px(740.))
-                            .px(px(28.))
-                            .py(px(36.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .max_w(px(740.))
+                                    .px(px(28.))
+                                    .py(px(32.))
                             .child(
                                 div()
                                     .p(px(20.))
@@ -2133,6 +2166,7 @@ impl AtlasApp {
                             })
                             .child(section("TRY IT"))
                             .child(examples),
+                            ),
                     ),
             )
             .into_any_element()
@@ -2209,13 +2243,10 @@ impl AtlasApp {
             );
         }
 
-        let body = div()
-            .id("login-body")
+        let body_inner = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
+            .w_full()
             .gap(px(14.))
             .p(px(18.))
             .when(!self.accounts.is_empty(), |d| {
@@ -2334,7 +2365,13 @@ impl AtlasApp {
                                                 .child(user_code),
                                         )
                                         .child(
-                                            ui::button("login-device-open", "Open browser ↗", t)
+                                            ui::button("login-device-open", "Open browser", t)
+                                                .gap(px(5.))
+                                                .child(file_icons::ui_icon(
+                                                    "arrow_up_right",
+                                                    12.,
+                                                    t.text_normal,
+                                                ))
                                                 .on_click(cx.listener(
                                                     move |_this, _: &ClickEvent, _window, cx| {
                                                         cx.open_url(&uri);
@@ -2373,9 +2410,15 @@ impl AtlasApp {
                                     .child(
                                         ui::button(
                                             "login-open-browser",
-                                            format!("Open {provider_name} ↗"),
+                                            format!("Open {provider_name}"),
                                             t,
                                         )
+                                        .gap(px(5.))
+                                        .child(file_icons::ui_icon(
+                                            "arrow_up_right",
+                                            12.,
+                                            t.text_normal,
+                                        ))
                                         .on_click(cx.listener(
                                             move |_this, _: &ClickEvent, _window, cx| {
                                                 cx.open_url(&create_url);
@@ -2444,6 +2487,13 @@ impl AtlasApp {
                         )
                     }),
             );
+        let body = div()
+            .id("login-body")
+            .flex_1()
+            .w_full()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(body_inner);
 
         div()
             .id("login-overlay")
@@ -2494,12 +2544,12 @@ impl AtlasApp {
                                     .child("Accounts & Private Repositories"),
                             )
                             .child(
-                                ui::ghost_button("login-x", "×", t)
+                                ui::ghost_button("login-x", "", t)
                                     .size(px(26.))
                                     .px(px(0.))
                                     .rounded_full()
-                                    .text_size(px(15.))
                                     .tooltip(ui::tooltip("Close (Esc)"))
+                                    .child(file_icons::ui_icon("close", 13., t.text_secondary))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.close_login(window, cx)
                                     })),
@@ -2711,13 +2761,10 @@ impl AtlasApp {
                     ),
             );
         }
-        let body = div()
-            .id("settings-body")
+        let body_inner = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
+            .w_full()
             .gap(px(12.))
             .p(px(18.))
             .child(self.setting_row("Theme", t, theme_row))
@@ -2793,6 +2840,13 @@ impl AtlasApp {
                         .child(note),
                 )
             });
+        let body = div()
+            .id("settings-body")
+            .flex_1()
+            .w_full()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(body_inner);
         div()
             .id("settings-overlay")
             .absolute()
@@ -2842,12 +2896,12 @@ impl AtlasApp {
                                     .child("Settings"),
                             )
                             .child(
-                                ui::ghost_button("settings-x", "×", t)
+                                ui::ghost_button("settings-x", "", t)
                                     .size(px(26.))
                                     .px(px(0.))
                                     .rounded_full()
-                                    .text_size(px(15.))
                                     .tooltip(ui::tooltip("Close (Esc)"))
+                                    .child(file_icons::ui_icon("close", 13., t.text_secondary))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.close_settings(window, cx)
                                     })),
@@ -2910,25 +2964,27 @@ impl Render for AtlasApp {
             window.set_window_title(&title);
             self.last_title = title;
         }
-        let tab_anim_key = self.active.map(|i| i + 1).unwrap_or(0);
         let content = div()
             .flex()
+            .flex_col()
             .flex_1()
+            .w_full()
+            .min_w(px(0.))
             .min_h(px(0.))
+            .overflow_hidden()
             .child(match self.active_view() {
                 Some(view) => div()
                     .flex()
+                    .flex_col()
                     .flex_1()
+                    .w_full()
+                    .min_w(px(0.))
                     .min_h(px(0.))
+                    .overflow_hidden()
                     .child(view)
                     .into_any_element(),
                 None => self.render_home(&t, cx),
             })
-            .with_animation(
-                ("tab-view", tab_anim_key),
-                Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(0.65 + 0.35 * delta),
-            )
             .into_any_element();
         div()
             .id("atlas-root")
@@ -2982,6 +3038,7 @@ impl Render for AtlasApp {
             .flex()
             .flex_col()
             .size_full()
+            .overflow_hidden()
             .bg(t.window_bg)
             .font_family(crate::theme::ui_font())
             .text_color(t.text_normal)

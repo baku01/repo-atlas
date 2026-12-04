@@ -874,7 +874,7 @@ impl RepoView {
             }
             Some(Loadable::Failed(message)) => out.push(FlatRow {
                 path: path.to_string(),
-                name: format!("⚠ {message}"),
+                name: format!("Error: {message}"),
                 depth,
                 kind: EntryKind::File,
                 expanded: false,

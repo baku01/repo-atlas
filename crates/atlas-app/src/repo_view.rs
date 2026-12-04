@@ -273,10 +273,12 @@ impl RepoView {
         div()
             .flex()
             .flex_none()
+            .w_full()
+            .min_w(px(0.))
             .items_center()
-            .gap(px(8.))
+            .gap(px(6.))
             .h(px(46.))
-            .px(px(14.))
+            .px(px(12.))
             .rounded(px(12.))
             .bg(t.toolbar_bg)
             .border_1()
@@ -285,16 +287,31 @@ impl RepoView {
             .overflow_hidden()
             .child(
                 div()
-                    .text_size(px(15.))
+                    .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text)
                     .flex_none()
-                    .max_w(px(230.))
+                    .max_w(px(195.))
                     .truncate()
                     .child(self.title()),
             )
             .when(info.map(|i| i.is_private).unwrap_or(false), |d| {
-                d.child(ui::chip("private", t.accent_soft, t.text_accent))
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(7.))
+                        .h(px(18.))
+                        .rounded_full()
+                        .bg(t.accent_soft)
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_accent)
+                        .child(file_icons::ui_icon("lock_outlined", 10., t.text_accent))
+                        .child("private"),
+                )
             })
             .when(info.map(|i| i.archived).unwrap_or(false), |d| {
                 d.child(ui::chip("archived", t.panel_top, t.text_secondary))
@@ -303,6 +320,7 @@ impl RepoView {
                 div()
                     .flex_1()
                     .min_w(px(0.))
+                    .overflow_hidden()
                     .truncate()
                     .text_size(px(12.))
                     .text_color(t.text_secondary)
@@ -317,17 +335,35 @@ impl RepoView {
                         format!("ref: {current_ref}"),
                         t.accent_soft,
                         t.text_accent,
-                        160.,
+                        126.,
                     )),
             )
             .when(info.is_some(), |d| {
                 d.child(
                     div()
+                        .flex()
                         .flex_none()
+                        .items_center()
+                        .gap(px(8.))
                         .whitespace_nowrap()
-                        .text_size(px(12.))
+                        .text_size(px(11.))
                         .text_color(t.text_secondary)
-                        .child(format!("★ {stars}  ⑂ {forks}")),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(file_icons::ui_icon("star_filled", 11., t.warning))
+                                .child(format!("{stars}")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(file_icons::ui_icon("git_branch", 11., t.text_secondary))
+                                .child(format!("{forks}")),
+                        ),
                 )
             })
             .when_some(rate, |d, r| {
@@ -347,11 +383,18 @@ impl RepoView {
                 )
             })
             .child(
-                ui::ghost_button("hdr-fav", if favorite { "★" } else { "☆" }, t)
+                ui::ghost_button("hdr-fav", "", t)
                     .w(px(28.))
                     .px(px(0.))
-                    .text_size(px(14.))
-                    .when(favorite, |d| d.text_color(t.warning))
+                    .child(file_icons::ui_icon(
+                        if favorite { "star_filled" } else { "star" },
+                        13.,
+                        if favorite {
+                            t.warning
+                        } else {
+                            t.text_secondary
+                        },
+                    ))
                     .tooltip(ui::tooltip(if favorite {
                         "Remove from favorites"
                     } else {
@@ -373,13 +416,18 @@ impl RepoView {
                     })),
             )
             .child(
-                ui::ghost_button("hdr-find", "Find", t)
-                    .gap(px(6.))
+                ui::ghost_button("hdr-find", "", t)
+                    .gap(px(5.))
                     .tooltip(ui::tooltip(format!(
                         "Quick file finder ({})",
                         crate::theme::shortcut("P")
                     )))
-                    .child(ui::kbd(crate::theme::shortcut("P"), t))
+                    .child(file_icons::ui_icon(
+                        "magnifying_glass",
+                        12.,
+                        t.text_secondary,
+                    ))
+                    .child("Find")
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.open_finder(window, cx)
@@ -387,24 +435,29 @@ impl RepoView {
                     ),
             )
             .child(
-                ui::ghost_button("hdr-refresh", "Refresh", t)
+                ui::ghost_button("hdr-refresh", "", t)
+                    .gap(px(5.))
                     .tooltip(ui::tooltip(format!(
                         "Refresh repository ({})",
                         crate::theme::shortcut("R")
                     )))
+                    .child(file_icons::ui_icon("rotate_cw", 12., t.text_secondary))
+                    .child("Refresh")
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                         this.refresh(cx);
                         this.show_toast("Refreshing repository…", false, cx);
                     })),
             )
-            .child(self.open_in_browser_button(
-                "hdr-browser",
-                "Browser",
-                "Open repository in browser",
-                url,
-                t,
-                cx,
-            ))
+            .child(
+                ui::ghost_button("hdr-browser", "", t)
+                    .gap(px(4.))
+                    .tooltip(ui::tooltip("Open repository in browser"))
+                    .child("Browser")
+                    .child(file_icons::ui_icon("arrow_up_right", 11., t.text_secondary))
+                    .on_click(cx.listener(move |_this, _: &ClickEvent, _window, cx| {
+                        cx.open_url(&url);
+                    })),
+            )
             .child(
                 ui::ghost_button("hdr-detail", "Details", t)
                     .when(detail_open, |d| {
@@ -431,7 +484,7 @@ impl RepoView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(264.))
+            .w(px(248.))
             .h_full()
             .rounded(px(12.))
             .overflow_hidden()
@@ -549,7 +602,9 @@ impl RepoView {
                                     } else {
                                         "Show branch in graph"
                                     }))
-                                    .when(checked, |d| d.child("✓"))
+                                    .when(checked, |d| {
+                                        d.child(file_icons::ui_icon("check", 10., t.text_on_accent))
+                                    })
                                     .on_click(cx.listener(
                                         move |this, _: &ClickEvent, _window, cx| {
                                             cx.stop_propagation();
@@ -579,9 +634,19 @@ impl RepoView {
                                 d.child(
                                     div()
                                         .id(("ref-lock", ix))
+                                        .flex()
                                         .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(18.))
+                                        .rounded_full()
+                                        .bg(t.panel_top)
                                         .tooltip(ui::tooltip("Protected branch"))
-                                        .child(ui::chip("🔒", t.panel_top, t.text_secondary)),
+                                        .child(file_icons::ui_icon(
+                                            "lock_outlined",
+                                            10.,
+                                            t.text_secondary,
+                                        )),
                                 )
                             })
                             .when(!gitlab, |d| {
@@ -655,13 +720,7 @@ impl RepoView {
                                 this.tab = MainTab::Graph;
                                 this.select_commit(&sha, cx);
                             }))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(11.))
-                                    .text_color(t.warning)
-                                    .child("◆"),
-                            )
+                            .child(file_icons::ui_icon("tag", 12., t.warning))
                             .child(
                                 div()
                                     .flex_1()
@@ -748,23 +807,28 @@ impl RepoView {
             .border_color(t.border_subtle)
             .overflow_hidden()
             .child(
-                ui::ghost_button(
-                    "toggle-left",
-                    if self.left_panel_open { "◀" } else { "▶" },
-                    t,
-                )
-                .mr(px(4.))
-                .size(px(26.))
-                .px(px(0.))
-                .tooltip(ui::tooltip(if self.left_panel_open {
-                    "Hide references panel"
-                } else {
-                    "Show references panel"
-                }))
-                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.left_panel_open = !this.left_panel_open;
-                    cx.notify();
-                })),
+                ui::ghost_button("toggle-left", "", t)
+                    .mr(px(4.))
+                    .size(px(26.))
+                    .px(px(0.))
+                    .child(file_icons::render_svg(
+                        if self.left_panel_open {
+                            "chevron_left"
+                        } else {
+                            "chevron_right"
+                        },
+                        px(13.),
+                        t.text_secondary,
+                    ))
+                    .tooltip(ui::tooltip(if self.left_panel_open {
+                        "Hide references panel"
+                    } else {
+                        "Show references panel"
+                    }))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.left_panel_open = !this.left_panel_open;
+                        cx.notify();
+                    })),
             )
             .child(
                 div()
@@ -791,28 +855,6 @@ impl RepoView {
                 MainTab::Issues => self.render_issues(t, cx),
             }
         };
-        let section_id: usize = if self.diff.is_some() {
-            10
-        } else {
-            match self.tab {
-                MainTab::Graph => 1,
-                MainTab::Files => 2,
-                MainTab::Pulls => 3,
-                MainTab::Issues => 4,
-            }
-        };
-        let animated_content = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_hidden()
-            .child(content)
-            .with_animation(
-                ("center-section", section_id),
-                Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(0.65 + 0.35 * delta),
-            );
         div()
             .flex()
             .flex_col()
@@ -826,7 +868,17 @@ impl RepoView {
             .shadow_xs()
             .overflow_hidden()
             .child(tabs)
-            .child(animated_content)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .w_full()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(content),
+            )
             .into_any_element()
     }
 
@@ -1980,9 +2032,9 @@ impl RepoView {
 
     fn render_right(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let width = if window.viewport_size().width < px(1080.) {
-            px(310.)
+            px(300.)
         } else {
-            px(356.)
+            px(340.)
         };
         let content = match &self.detail {
             Detail::Overview => self.detail_overview(t),
@@ -1992,8 +2044,6 @@ impl RepoView {
         };
         div()
             .id("detail-scroll")
-            .flex()
-            .flex_col()
             .flex_none()
             .w(width)
             .h_full()
@@ -2033,6 +2083,8 @@ impl RepoView {
         let mut panel = div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w(px(0.))
             .gap(px(10.))
             .p(px(14.))
             .overflow_hidden();
@@ -2106,6 +2158,10 @@ impl RepoView {
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(10.))
                             .px(px(10.))
                             .py(px(8.))
                             .rounded(px(6.))
@@ -2114,10 +2170,27 @@ impl RepoView {
                             .border_color(t.border_subtle)
                             .text_size(px(12.))
                             .text_color(t.text_secondary)
-                            .child(format!(
-                                "★ {}  ·  ⑂ {}  ·  {} open issues",
-                                info.stars, info.forks, info.open_issues
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(file_icons::ui_icon("star_filled", 12., t.warning))
+                                    .child(format!("{}", info.stars)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(file_icons::ui_icon(
+                                        "git_branch",
+                                        12.,
+                                        t.text_secondary,
+                                    ))
+                                    .child(format!("{}", info.forks)),
+                            )
+                            .child(format!("{} open issues", info.open_issues)),
                     )
                     .when_some(info.updated_at, |d, ts| {
                         d.child(
@@ -2263,6 +2336,8 @@ impl RepoView {
         let shell = div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w(px(0.))
             .gap(px(10.))
             .py(px(14.))
             .overflow_hidden();
@@ -2479,6 +2554,8 @@ impl RepoView {
         let shell = div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w(px(0.))
             .gap(px(10.))
             .py(px(14.))
             .overflow_hidden();
@@ -2598,6 +2675,8 @@ impl RepoView {
         let shell = div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w(px(0.))
             .gap(px(10.))
             .py(px(14.))
             .overflow_hidden();
@@ -2665,15 +2744,12 @@ impl RepoView {
 
     fn render_finder(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let results = self.finder_results(cx, 24);
-        let mut list = div()
-            .id("finder-list")
-            .flex()
-            .flex_col()
-            .max_h(px(340.))
-            .overflow_y_scroll();
+        let mut rows_col = div().flex().flex_col().w_full();
         if results.is_empty() && !matches!(self.tree, Loadable::Loading) {
-            list = list.child(
+            rows_col = rows_col.child(
                 div()
+                    .flex_none()
+                    .w_full()
                     .py(px(24.))
                     .text_center()
                     .text_size(px(12.))
@@ -2690,14 +2766,16 @@ impl RepoView {
                 .to_string();
             let hover = t.hover_row;
             let active_bg = t.selected_row;
-            list = list.child(
+            rows_col = rows_col.child(
                 div()
                     .id(("finder-item", ix))
                     .relative()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(8.))
-                    .h(px(28.))
+                    .w_full()
+                    .h(px(30.))
                     .px(px(12.))
                     .rounded(px(5.))
                     .overflow_hidden()
@@ -2747,6 +2825,12 @@ impl RepoView {
                     ),
             );
         }
+        let list = div()
+            .id("finder-list")
+            .w_full()
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .child(rows_col);
         let status = match &self.tree {
             Loadable::Loading => Some("Indexing files…".to_string()),
             Loadable::Failed(message) => Some(message.clone()),
@@ -2865,6 +2949,8 @@ impl Render for RepoView {
         let body = div()
             .flex()
             .flex_1()
+            .w_full()
+            .min_w(px(0.))
             .min_h(px(0.))
             .gap(px(8.))
             .overflow_hidden()
@@ -2904,6 +2990,9 @@ impl Render for RepoView {
             .flex()
             .flex_col()
             .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_hidden()
             .px(px(8.))
             .pb(px(8.))
             .gap(px(8.))
