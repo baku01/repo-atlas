@@ -1021,7 +1021,11 @@ impl Render for TextInput {
                         .text_color(theme.text_secondary)
                         .hover(move |s| s.bg(hover_bg).text_color(text_bright))
                         .active(move |s| s.bg(active_bg))
-                        .child("×")
+                        .child(crate::file_icons::ui_icon(
+                            "close",
+                            11.,
+                            theme.text_secondary,
+                        ))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.set_text("", cx);
