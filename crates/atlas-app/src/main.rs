@@ -12,6 +12,7 @@ mod file_icons;
 mod platform_icon;
 mod repo;
 mod repo_view;
+mod scrollbar;
 mod settings_global;
 mod task;
 mod text_input;

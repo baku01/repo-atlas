@@ -5,16 +5,26 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use atlas_core::ascii_cinema::{AsciiLine, AsciiScene};
+use atlas_core::ascii_cinema::{self, AsciiLine, AsciiScene};
 use gpui::{
-    Animation, AnimationExt, AnyElement, FontWeight, HighlightStyle, Hsla, StyledText, div,
-    prelude::*, px, rgba,
+    Animation, AnimationExt, AnyElement, FontWeight, HighlightStyle, Hsla, Pixels, StyledText, div,
+    linear_color_stop, linear_gradient, prelude::*, pulsating_between, px, rgba,
 };
 
 use crate::theme::{Theme, mono_font};
 
-const COLS: usize = 72;
-const ROWS: usize = 9;
+/// Same grid as the cinema scenes, so the stage keeps its size when a scene replaces the birds.
+const COLS: usize = 96;
+const ROWS: usize = 20;
+const _: () = assert!(COLS == ascii_cinema::COLS && ROWS == ascii_cinema::ROWS);
+/// Width / height of one character cell assumed by the cinema decoder.
+const CELL_ASPECT: f32 = 0.56;
+/// Inner padding of the stage around the art.
+const STAGE_PAD_X: f32 = 16.;
+const STAGE_PAD_Y: f32 = 14.;
+/// Largest art font: beyond this the scene gets blurry/blocky rather than more detailed.
+const MAX_ART_FONT: f32 = 10.;
+const MIN_ART_FONT: f32 = 5.;
 /// Virtual wrap dimensions (wider/taller than visible canvas so birds enter & exit off-edge).
 const WRAP_W: f32 = (COLS + 22) as f32;
 const WRAP_H: f32 = (ROWS + 12) as f32;
@@ -150,6 +160,34 @@ const FLOCK: &[Bird] = &[
         flap_offset: 0.55,
         large: false,
     },
+    // The 96×20 stage is larger than the original 72×9 one: a few more birds keep it lively.
+    Bird {
+        x0: 0.04,
+        y0: 0.36,
+        vx: 1.0,
+        vy: 1.0,
+        flaps: 8.0,
+        flap_offset: 0.52,
+        large: true,
+    },
+    Bird {
+        x0: 0.90,
+        y0: 0.56,
+        vx: 1.0,
+        vy: 1.0,
+        flaps: 10.0,
+        flap_offset: 0.83,
+        large: false,
+    },
+    Bird {
+        x0: 0.40,
+        y0: 0.94,
+        vx: 1.0,
+        vy: 1.0,
+        flaps: 10.0,
+        flap_offset: 0.12,
+        large: false,
+    },
 ];
 
 /// Renders one ASCII frame into `ROWS` lines of `COLS` characters for `delta ∈ [0.0, 1.0]`.
@@ -200,18 +238,17 @@ pub fn render_grid(delta: f32) -> Vec<String> {
         .collect()
 }
 
-fn styled_ascii_line(line: String, t: &Theme) -> StyledText {
-    let core = if t.is_dark { t.text_accent } else { t.text };
-    let mid = if t.is_dark {
-        t.text_accent.opacity(0.76)
-    } else {
-        t.text.opacity(0.72)
-    };
-    let soft = if t.is_dark {
-        t.text_secondary.opacity(0.55)
-    } else {
-        t.text_secondary.opacity(0.52)
-    };
+/// The stage is a dark "screen" in both themes: the luminance ramp maps bright pixels to dense
+/// glyphs, which only reads correctly as light-on-dark (on a light background every scene would
+/// look like a photographic negative).
+const SCREEN_TOP: u32 = 0x0F141CFF;
+const SCREEN_BOTTOM: u32 = 0x080B10FF;
+
+fn styled_ascii_line(line: String) -> StyledText {
+    // Fixed palette tuned for the dark screen (independent of the app theme).
+    let core: Hsla = rgba(0x9CD1FFFF).into();
+    let mid: Hsla = rgba(0x79C0FFC2).into();
+    let soft: Hsla = rgba(0x9BA6B68C).into();
 
     let mut highlights = Vec::new();
     for (idx, ch) in line.char_indices() {
@@ -236,18 +273,7 @@ fn styled_ascii_line(line: String, t: &Theme) -> StyledText {
     StyledText::new(line).with_highlights(highlights)
 }
 
-fn cinema_rgb_to_hsla(rgb: u32, dark: bool) -> Hsla {
-    if dark {
-        rgba((rgb << 8) | 0xFF).into()
-    } else {
-        let r = (((rgb >> 16) & 0xFF) as f32 * 0.62) as u32;
-        let g = (((rgb >> 8) & 0xFF) as f32 * 0.62) as u32;
-        let b = ((rgb & 0xFF) as f32 * 0.62) as u32;
-        rgba((r << 24) | (g << 16) | (b << 8) | 0xFF).into()
-    }
-}
-
-fn styled_cinema_line(line: &AsciiLine, dark: bool) -> StyledText {
+fn styled_cinema_line(line: &AsciiLine) -> StyledText {
     let highlights: Vec<_> = line
         .spans
         .iter()
@@ -255,7 +281,7 @@ fn styled_cinema_line(line: &AsciiLine, dark: bool) -> StyledText {
             (
                 range.clone(),
                 HighlightStyle {
-                    color: Some(cinema_rgb_to_hsla(*rgb, dark)),
+                    color: Some(rgba((*rgb << 8) | 0xFF).into()),
                     ..Default::default()
                 },
             )
@@ -264,139 +290,209 @@ fn styled_cinema_line(line: &AsciiLine, dark: bool) -> StyledText {
     StyledText::new(line.text.clone()).with_highlights(highlights)
 }
 
+/// Everything the opening-screen banner needs to render one frame.
+pub struct CinemaBanner {
+    pub scene: Option<Arc<AsciiScene>>,
+    /// Bumped on every new scene so its animation restarts from frame 0.
+    pub scene_seq: usize,
+    pub loading: bool,
+    /// The last fetch failed (offline or the APIs are down).
+    pub failed: bool,
+    /// Width the banner occupies, used to size the art so all 96 columns fit.
+    pub width: Pixels,
+    /// Advance of one monospace glyph divided by the font size (measured by the text system).
+    pub advance_ratio: f32,
+}
+
+impl CinemaBanner {
+    /// Font size, line height and stage height for the current width. The line height follows
+    /// the cell aspect the decoder assumed, so scenes are not squashed or stretched.
+    fn metrics(&self) -> (f32, f32, f32) {
+        let ratio = self.advance_ratio.clamp(0.4, 0.8);
+        let usable = (f32::from(self.width) - STAGE_PAD_X * 2.).max(0.);
+        let font = (usable / (COLS as f32 * ratio)).clamp(MIN_ART_FONT, MAX_ART_FONT);
+        let line_height = (font * ratio / CELL_ASPECT).round().max(1.);
+        let stage_height = line_height * ROWS as f32 + STAGE_PAD_Y * 2.;
+        (font, line_height, stage_height)
+    }
+}
+
+fn category_color(category: &str, t: &Theme) -> Hsla {
+    match category {
+        "CINEMA" => t.warning,
+        "ANIME" => t.merged,
+        "OFFLINE" => t.text_secondary,
+        _ => t.accent,
+    }
+}
+
 /// GPU-animated dense ASCII cinema hero banner for the opening screen.
 ///
-/// Plays dense full-color animated scenes fetched from live Movie / TV Series / Anime APIs
-/// (`archive.org`, `nekos.best`, `otakugifs.xyz`), falling back seamlessly to the built-in
-/// infinite looping Birds animation while loading or offline.
-pub fn render_cinema_banner(
-    scene: Option<Arc<AsciiScene>>,
-    scene_seq: usize,
-    loading: bool,
-    t: Theme,
-    shuffle_button: AnyElement,
-) -> AnyElement {
-    let (badge_cat, badge_title) = match &scene {
-        Some(s) => (s.category, s.title.clone()),
-        None if loading => ("CINEMA", "Loading iconic scene…".to_string()),
-        None => ("ASCII", "Birds in Flight".to_string()),
+/// A dark "screen" plays dense full-color animated scenes fetched from live Movie / TV Series /
+/// Anime APIs (`archive.org`, `nekos.best`, `otakugifs.xyz`), falling back seamlessly to the
+/// built-in infinite looping Birds animation while loading or offline. Below it, a caption bar
+/// (never overlapping the art) names the scene and holds the "next scene" control.
+pub fn render_cinema_banner(banner: CinemaBanner, t: Theme, next_button: AnyElement) -> AnyElement {
+    let (font, line_height, stage_height) = banner.metrics();
+    let (category, title, source): (&'static str, String, String) = match &banner.scene {
+        Some(scene) => (
+            scene.category,
+            scene.title.clone(),
+            if banner.failed {
+                "couldn't load another scene".to_string()
+            } else {
+                format!("via {}", scene.source)
+            },
+        ),
+        None if banner.loading => (
+            "ASCII",
+            "Birds in Flight".to_string(),
+            "fetching a scene…".to_string(),
+        ),
+        None if banner.failed => (
+            "OFFLINE",
+            "Birds in Flight".to_string(),
+            "built-in animation".to_string(),
+        ),
+        None => (
+            "ASCII",
+            "Birds in Flight".to_string(),
+            "built-in animation".to_string(),
+        ),
     };
 
-    let stage: AnyElement = if let Some(scene) = scene {
-        let duration = Duration::from_millis(scene.total_duration_ms());
-        let dark = t.is_dark;
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-            .with_animation(
-                ("ascii-cinema-loop", scene_seq),
+    let art = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .font_family(mono_font())
+        .text_size(px(font))
+        .line_height(px(line_height))
+        .whitespace_nowrap();
+    let art: AnyElement = match banner.scene {
+        Some(scene) => {
+            let duration = Duration::from_millis(scene.total_duration_ms());
+            art.with_animation(
+                ("ascii-cinema-loop", banner.scene_seq),
                 Animation::new(duration).repeat(),
-                move |container, delta| {
+                move |stack, delta| {
                     let frame = scene.frame_at(delta);
-                    let mut stack = div()
-                        .flex()
-                        .flex_col()
-                        .font_family(mono_font())
-                        .text_size(px(8.0))
-                        .line_height(px(8.2))
-                        .whitespace_nowrap();
-                    for line in &frame.lines {
-                        stack = stack.child(styled_cinema_line(line, dark));
-                    }
-                    container.child(stack)
+                    stack.children(frame.lines.iter().map(styled_cinema_line))
                 },
             )
             .into_any_element()
-    } else {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
+        }
+        None => art
             .with_animation(
                 "ascii-birds-loop",
-                Animation::new(Duration::from_millis(6400)).repeat(),
-                move |container, delta| {
-                    let lines = render_grid(delta);
-                    let mut stack = div()
-                        .flex()
-                        .flex_col()
-                        .font_family(mono_font())
-                        .text_size(px(10.5))
-                        .line_height(px(10.5))
-                        .whitespace_nowrap();
-                    for line in lines {
-                        stack = stack.child(styled_ascii_line(line, &t));
-                    }
-                    container.child(stack)
+                // 118-column wrap in 8 s ≈ the original flight speed (94 columns in 6.4 s).
+                Animation::new(Duration::from_millis(8000)).repeat(),
+                |stack, delta| {
+                    stack.children(render_grid(delta).into_iter().map(styled_ascii_line))
                 },
             )
-            .into_any_element()
+            .into_any_element(),
     };
 
-    let caption_bg = if t.is_dark {
-        t.panel_bg.opacity(0.84)
-    } else {
-        t.panel_raised.opacity(0.88)
-    };
-
-    div()
-        .relative()
+    let stage = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
         .w_full()
-        .h(px(192.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(t.border_subtle)
-        .bg(t.code_bg.opacity(if t.is_dark { 0.92 } else { 0.78 }))
+        .h(px(stage_height))
+        // GPUI clips children to rectangles only, so the screen rounds its own top corners to
+        // follow the hero card (radius 12 minus its 1px border).
+        .rounded_t(px(11.))
+        .px(px(STAGE_PAD_X))
+        .py(px(STAGE_PAD_Y))
         .overflow_hidden()
-        .child(stage)
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(rgba(SCREEN_TOP), 0.),
+            linear_color_stop(rgba(SCREEN_BOTTOM), 1.),
+        ))
+        .child(art);
+
+    let accent = category_color(category, &t);
+    let pill = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .h(px(20.))
+        .px(px(7.))
+        .rounded(px(5.))
+        .bg(accent.opacity(0.14))
+        .border_1()
+        .border_color(accent.opacity(0.32))
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(accent)
+        .child({
+            let dot = div().flex_none().size(px(6.)).rounded_full().bg(accent);
+            if banner.loading {
+                dot.with_animation(
+                    "ascii-loading-dot",
+                    Animation::new(Duration::from_millis(1000))
+                        .repeat()
+                        .with_easing(pulsating_between(0.25, 1.)),
+                    |dot, delta| dot.opacity(delta),
+                )
+                .into_any_element()
+            } else {
+                dot.into_any_element()
+            }
+        })
+        .child(category);
+
+    let caption = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .w_full()
+        .h(px(38.))
+        .px(px(12.))
+        .bg(t.panel_bg)
+        .border_t_1()
+        .border_color(t.border_subtle)
+        .child(pill)
         .child(
             div()
-                .absolute()
-                .bottom(px(8.))
-                .left(px(10.))
-                .right(px(10.))
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
-                .items_center()
-                .justify_between()
+                .items_baseline()
                 .gap(px(8.))
+                .overflow_hidden()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .max_w(px(420.))
-                        .px(px(8.))
-                        .h(px(22.))
-                        .rounded(px(6.))
-                        .bg(caption_bg)
-                        .border_1()
-                        .border_color(t.border)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text_accent)
-                                .child(badge_cat),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(10.5))
-                                .text_color(t.text_secondary)
-                                .child(badge_title),
-                        ),
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text)
+                        .child(title),
                 )
-                .child(shuffle_button),
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(px(11.))
+                        .text_color(t.text_disabled)
+                        .child(source),
+                ),
         )
+        .child(next_button);
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .overflow_hidden()
+        .child(stage)
+        .child(caption)
         .into_any_element()
 }
 

@@ -16,7 +16,7 @@ use atlas_core::util;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, Context, Entity,
     FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton,
-    Rgba, SystemMenuType, Window, WindowControlArea, actions, div, ease_out_quint,
+    Rgba, ScrollHandle, SystemMenuType, Window, WindowControlArea, actions, div, ease_out_quint,
     linear_color_stop, linear_gradient, prelude::*, px, transparent_black,
 };
 
@@ -24,6 +24,7 @@ use crate::ascii_birds;
 use crate::avatar_cache;
 use crate::file_icons;
 use crate::repo::RepoView;
+use crate::scrollbar;
 use crate::settings_global::{SettingsGlobal, update_settings};
 use crate::task::run_async;
 use crate::text_input::{InputEvent, TextInput};
@@ -153,6 +154,14 @@ pub struct AtlasApp {
     ascii_scene: Option<Arc<AsciiScene>>,
     ascii_seq: usize,
     ascii_loading: bool,
+    /// The last fetch failed (offline / API down): the built-in animation keeps playing.
+    ascii_failed: bool,
+    home_scroll: ScrollHandle,
+    /// Horizontal strip of tabs; children are `[Home, tab 0, tab 1, …]`.
+    tabs_scroll: ScrollHandle,
+    my_repos_scroll: ScrollHandle,
+    login_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
     ascii_seed: u64,
     // Updates
     update: UpdateState,
@@ -301,6 +310,12 @@ impl AtlasApp {
             ascii_scene: None,
             ascii_seq: 0,
             ascii_loading: false,
+            ascii_failed: false,
+            home_scroll: ScrollHandle::new(),
+            tabs_scroll: ScrollHandle::new(),
+            my_repos_scroll: ScrollHandle::new(),
+            login_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
             ascii_seed: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -334,6 +349,10 @@ impl AtlasApp {
     // ---- dynamic ASCII cinema ------------------------------------------------------------------
 
     fn load_next_ascii_scene(&mut self, cx: &mut Context<Self>) {
+        // One fetch at a time: repeated clicks must not race each other.
+        if self.ascii_loading {
+            return;
+        }
         self.ascii_loading = true;
         self.ascii_seed = self.ascii_seed.wrapping_add(1);
         let seed = self.ascii_seed;
@@ -343,6 +362,7 @@ impl AtlasApp {
             move || ascii_cinema::fetch_random_scene(&http, seed),
             |this, result, cx| {
                 this.ascii_loading = false;
+                this.ascii_failed = result.is_err();
                 if let Ok(scene) = result {
                     this.ascii_seq = this.ascii_seq.wrapping_add(1);
                     this.ascii_scene = Some(Arc::new(scene));
@@ -774,6 +794,7 @@ impl AtlasApp {
             Ok(index) => {
                 self.home_error = None;
                 self.active = Some(index);
+                self.reveal_active_tab();
                 self.url_input.update(cx, |i, cx| i.set_text("", cx));
                 self.persist_tabs(cx);
                 self.focus_handle.focus(window, cx);
@@ -783,8 +804,16 @@ impl AtlasApp {
         cx.notify();
     }
 
+    /// Brings the active tab into view when the strip overflows (keyboard switching, new tabs).
+    /// Applied at the next prepaint, so it also works for a tab that is not rendered yet.
+    fn reveal_active_tab(&self) {
+        self.tabs_scroll
+            .scroll_to_item(self.active.map_or(0, |index| index + 1));
+    }
+
     fn select_tab(&mut self, active: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.active = active;
+        self.reveal_active_tab();
         match active {
             None => {
                 let handle = self.url_input.focus_handle(cx);
@@ -1123,7 +1152,8 @@ impl AtlasApp {
             .min_w(px(0.))
             .items_center()
             .gap(px(4.))
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .track_scroll(&self.tabs_scroll);
         tabs_strip =
             tabs_strip.child(
                 tab_base(self.active.is_none())
@@ -1903,11 +1933,22 @@ impl AtlasApp {
             }
         }
         let list = div()
-            .id("my-repos-list")
+            .relative()
             .w_full()
-            .max_h(px(360.))
-            .overflow_y_scroll()
-            .child(rows_col);
+            .child(
+                div()
+                    .id("my-repos-list")
+                    .w_full()
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.my_repos_scroll)
+                    .child(rows_col),
+            )
+            .child(scrollbar::vertical(
+                "my-repos-scrollbar",
+                &self.my_repos_scroll,
+                t,
+            ));
 
         div()
             .mt(px(22.))
@@ -2001,8 +2042,58 @@ impl AtlasApp {
             .into_any_element()
     }
 
-    fn render_home(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+    /// "Next scene" control of the ASCII cinema banner (inert while a scene is being fetched).
+    fn render_next_scene_button(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let loading = self.ascii_loading;
+        let hover_bg = t.panel_top;
+        let hover_fg = t.text;
+        div()
+            .id("ascii-next-scene")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .h(px(24.))
+            .px(px(9.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.panel_raised)
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_secondary)
+            .child(file_icons::ui_icon("rotate_cw", 12., t.text_secondary))
+            .child(if loading { "Loading…" } else { "Next scene" })
+            .when(loading, |d| d.opacity(0.6))
+            .when(!loading, |d| {
+                d.cursor_pointer()
+                    .tooltip(ui::tooltip(
+                        "Load another iconic movie, series or anime ASCII scene",
+                    ))
+                    .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.load_next_ascii_scene(cx);
+                    }))
+            })
+            .into_any_element()
+    }
+
+    fn render_home(&self, t: &Theme, window: &Window, cx: &Context<Self>) -> AnyElement {
         let settings = &cx.global::<SettingsGlobal>().0;
+        // Width of the hero card's banner: home card (8px margins + 1px borders), content column
+        // (max 740px, 28px side padding) and the hero card's own 1px borders.
+        let banner_width =
+            px(((f32::from(window.viewport_size().width) - 18.).min(740.) - 56. - 2.).max(0.));
+        let advance_ratio = {
+            let text_system = cx.text_system();
+            text_system
+                .ch_advance(
+                    text_system.resolve_font(&gpui::font(crate::theme::mono_font())),
+                    px(100.),
+                )
+                .map(|advance| f32::from(advance) / 100.)
+                .unwrap_or(0.6)
+        };
         let card = || {
             div()
                 .flex()
@@ -2086,12 +2177,14 @@ impl AtlasApp {
             .border_color(t.border)
             .bg(t.app_bg)
             .shadow_xs()
+            .relative()
             .overflow_hidden()
             .child(
                 div()
                     .id("home-scroll")
                     .size_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.home_scroll)
                     .child(
                         div()
                             .flex()
@@ -2108,123 +2201,95 @@ impl AtlasApp {
                                     .py(px(32.))
                             .child(
                                 div()
-                                    .p(px(20.))
-                                    .rounded(px(10.))
+                                    .flex()
+                                    .flex_col()
+                                    .rounded(px(12.))
                                     .border_1()
                                     .border_color(t.border)
-                                    .bg(linear_gradient(
-                                        160.,
-                                        linear_color_stop(t.glow, 0.),
-                                        linear_color_stop(t.panel_bg, 0.85),
-                                    ))
+                                    .bg(t.panel_bg)
                                     .shadow_sm()
+                                    .overflow_hidden()
                                     .child(ascii_birds::render_cinema_banner(
-                                        self.ascii_scene.clone(),
-                                        self.ascii_seq,
-                                        self.ascii_loading,
+                                        ascii_birds::CinemaBanner {
+                                            scene: self.ascii_scene.clone(),
+                                            scene_seq: self.ascii_seq,
+                                            loading: self.ascii_loading,
+                                            failed: self.ascii_failed,
+                                            width: banner_width,
+                                            advance_ratio,
+                                        },
                                         *t,
-                                        div()
-                                            .id("ascii-next-scene")
-                                            .flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .h(px(22.))
-                                            .px(px(8.))
-                                            .rounded(px(6.))
-                                            .bg(if t.is_dark {
-                                                t.panel_bg.opacity(0.86)
-                                            } else {
-                                                t.panel_raised.opacity(0.9)
-                                            })
-                                            .border_1()
-                                            .border_color(t.border)
-                                            .text_size(px(10.5))
-                                            .text_color(t.text_secondary)
-                                            .cursor_pointer()
-                                            .tooltip(ui::tooltip(
-                                                "Load another iconic movie, series or anime ASCII scene",
-                                            ))
-                                            .hover({
-                                                let hover_bg = t.panel_top;
-                                                let hover_fg = t.text;
-                                                move |s| s.bg(hover_bg).text_color(hover_fg)
-                                            })
-                                            .child(file_icons::ui_icon(
-                                                "rotate_cw",
-                                                11.,
-                                                t.text_secondary,
-                                            ))
-                                            .child(if self.ascii_loading {
-                                                "Loading…"
-                                            } else {
-                                                "Next scene"
-                                            })
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _window, cx| {
-                                                    this.load_next_ascii_scene(cx);
-                                                },
-                                            ))
-                                            .into_any_element(),
+                                        self.render_next_scene_button(t, cx),
                                     ))
                                     .child(
                                         div()
-                                            .mt(px(14.))
-                                            .text_size(px(24.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(t.text)
-                                            .child(APP_NAME),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(px(4.))
-                                            .text_size(px(13.))
-                                            .line_height(px(19.))
-                                            .text_color(t.text_secondary)
-                                            .child("Explore any GitHub or GitLab repository — public or private — without cloning it."),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(px(16.))
                                             .flex()
-                                            .items_center()
-                                            .gap(px(8.))
+                                            .flex_col()
+                                            .p(px(20.))
+                                            .rounded_b(px(11.))
+                                            .bg(linear_gradient(
+                                                160.,
+                                                linear_color_stop(t.glow, 0.),
+                                                linear_color_stop(t.panel_bg, 0.85),
+                                            ))
                                             .child(
                                                 div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .child(self.url_input.clone()),
+                                                    .text_size(px(24.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(t.text)
+                                                    .child(APP_NAME),
                                             )
-                                            .child(ui::primary_button("home-open", "Open", t).on_click(
-                                                cx.listener(|this, _: &ClickEvent, window, cx| {
-                                                    let text = this.url_input.read(cx).text();
-                                                    this.open_repo(&text, window, cx);
-                                                }),
-                                            )),
-                                    )
-                                    .when_some(self.home_error.clone(), |d, message| {
-                                        d.child(
-                                            div()
-                                                .mt(px(10.))
-                                                .px(px(12.))
-                                                .py(px(8.))
-                                                .rounded(px(8.))
-                                                .bg(t.danger.opacity(0.14))
-                                                .border_1()
-                                                .border_color(t.danger.opacity(0.35))
-                                                .text_size(px(12.))
-                                                .line_height(px(17.))
-                                                .text_color(t.danger)
-                                                .child(message),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .mt(px(10.))
-                                            .text_size(px(11.))
-                                            .line_height(px(16.))
-                                            .text_color(t.text_disabled)
-                                            .child("Accepts web URLs (…/tree/branch/path, …/commit/sha, …/pull/1), git@ and ssh:// addresses, `git clone` lines and owner/name."),
+                                            .child(
+                                                div()
+                                                    .mt(px(4.))
+                                                    .text_size(px(13.))
+                                                    .line_height(px(19.))
+                                                    .text_color(t.text_secondary)
+                                                    .child("Explore any GitHub or GitLab repository — public or private — without cloning it."),
+                                            )
+                                            .child(
+                                                div()
+                                                    .mt(px(16.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .child(self.url_input.clone()),
+                                                    )
+                                                    .child(ui::primary_button("home-open", "Open", t).on_click(
+                                                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                                                            let text = this.url_input.read(cx).text();
+                                                            this.open_repo(&text, window, cx);
+                                                        }),
+                                                    )),
+                                            )
+                                            .when_some(self.home_error.clone(), |d, message| {
+                                                d.child(
+                                                    div()
+                                                        .mt(px(10.))
+                                                        .px(px(12.))
+                                                        .py(px(8.))
+                                                        .rounded(px(8.))
+                                                        .bg(t.danger.opacity(0.14))
+                                                        .border_1()
+                                                        .border_color(t.danger.opacity(0.35))
+                                                        .text_size(px(12.))
+                                                        .line_height(px(17.))
+                                                        .text_color(t.danger)
+                                                        .child(message),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .mt(px(10.))
+                                                    .text_size(px(11.))
+                                                    .line_height(px(16.))
+                                                    .text_color(t.text_disabled)
+                                                    .child("Accepts web URLs (…/tree/branch/path, …/commit/sha, …/pull/1), git@ and ssh:// addresses, `git clone` lines and owner/name."),
+                                            ),
                                     ),
                             )
                             .when(!signed_in, |d| {
@@ -2287,6 +2352,7 @@ impl AtlasApp {
                             ),
                     ),
             )
+            .child(scrollbar::vertical("home-scrollbar", &self.home_scroll, t))
             .into_any_element()
     }
 
@@ -2605,13 +2671,17 @@ impl AtlasApp {
                         )
                     }),
             );
-        let body = div()
-            .id("login-body")
-            .flex_1()
-            .w_full()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .child(body_inner);
+        let body = scrollbar::frame(
+            div()
+                .id("login-body")
+                .flex_1()
+                .w_full()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .track_scroll(&self.login_scroll)
+                .child(body_inner),
+            scrollbar::vertical("login-scrollbar", &self.login_scroll, t),
+        );
 
         div()
             .id("login-overlay")
@@ -2958,13 +3028,17 @@ impl AtlasApp {
                         .child(note),
                 )
             });
-        let body = div()
-            .id("settings-body")
-            .flex_1()
-            .w_full()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .child(body_inner);
+        let body = scrollbar::frame(
+            div()
+                .id("settings-body")
+                .flex_1()
+                .w_full()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .track_scroll(&self.settings_scroll)
+                .child(body_inner),
+            scrollbar::vertical("settings-scrollbar", &self.settings_scroll, t),
+        );
         div()
             .id("settings-overlay")
             .absolute()
@@ -3101,7 +3175,7 @@ impl Render for AtlasApp {
                     .overflow_hidden()
                     .child(view)
                     .into_any_element(),
-                None => self.render_home(&t, cx),
+                None => self.render_home(&t, window, cx),
             })
             .into_any_element();
         div()

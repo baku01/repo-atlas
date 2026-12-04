@@ -20,3 +20,24 @@
 * `.id(...)` must precede `.on_click`, `.hover`, `.overflow_y_scroll`.
 * `uniform_list` rows are produced through `cx.processor(Self::method)`.
 * Text input follows `examples/input.rs` (IME-aware `EntityInputHandler`).
+
+## Visual pitfalls (read before touching layout)
+
+* **GPUI never draws scrollbars.** `overflow_*_scroll()` and `uniform_list` only react to the
+  wheel / trackpad; Zed paints its bars itself (`crates/ui/src/components/scrollbar.rs`). Every
+  scrolled area here gets one from `crates/atlas-app/src/scrollbar.rs`:
+  `scrollbar::frame(list.track_scroll(&handle), scrollbar::vertical(id, &handle, t))`, or a
+  `.relative()` parent + `scrollbar::vertical/both(...)` as its **last** child (it must prepaint
+  after the scrolled element so the handle already holds this frame's `max_offset`).
+  A `ScrollHandle` / `UniformListScrollHandle` stored in the view is required (`track_scroll`).
+* **Horizontal scrolling in `uniform_list`** needs
+  `.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)` plus
+  `.with_width_from_item(Some(widest_row))`; the row is measured with `MaxContent`, so give it an
+  intrinsic width (`min_w`) instead of relying on `flex_1` children.
+* **Sticky gutters**: rows are placed at `scroll_offset.x`; an `.absolute().left(-offset.x)` child
+  stays pinned (the offset read inside the row processor is already clamped for the frame).
+* `ScrollHandle::scroll_to_item(ix)` indexes the **direct children** of the scrolled div.
+* Content masks are rectangular: a child with a background inside a rounded `overflow_hidden`
+  parent must round its own corners (`rounded_t` / `rounded_b`).
+* ASCII art from `ascii_cinema` maps bright pixels to dense glyphs: it must sit on a dark
+  background in both themes, with line height `font × advance / 0.56` (the decoder's cell aspect).

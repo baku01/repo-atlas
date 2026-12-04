@@ -11,7 +11,7 @@ use atlas_core::provider::{CommitQuery, Provider};
 use atlas_core::settings::Settings;
 use atlas_core::url::{ProviderKind, RepoRef, Target, split_ref_path};
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription,
+    AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle, Subscription,
     UniformListScrollHandle, Window,
 };
 
@@ -23,6 +23,9 @@ use crate::theme::Theme;
 /// Largest file we try to display (bytes); larger ones are cut at a line boundary.
 const MAX_VIEW_BYTES: usize = 2_000_000;
 const MAX_REF_PAGES: u32 = 10;
+/// Results shown by the quick file finder. Rendering, keyboard navigation and submit must agree,
+/// otherwise the selection can move past the last visible row.
+pub const FINDER_RESULTS: usize = 50;
 
 #[derive(Debug, Clone)]
 pub enum Loadable<T> {
@@ -143,6 +146,7 @@ pub struct ListState<T> {
     pub loading: bool,
     pub loaded: bool,
     pub error: Option<String>,
+    pub scroll: UniformListScrollHandle,
 }
 
 impl<T> ListState<T> {
@@ -154,6 +158,7 @@ impl<T> ListState<T> {
             loading: false,
             loaded: false,
             error: None,
+            scroll: UniformListScrollHandle::new(),
         }
     }
 }
@@ -184,6 +189,8 @@ pub struct DiffState {
     pub split: Vec<DiffRow>,
     pub dark: bool,
     pub scroll: UniformListScrollHandle,
+    /// Longest line (in characters) of either side, used to size the horizontal scroll extent.
+    pub widest_chars: usize,
 }
 
 pub struct RepoView {
@@ -209,6 +216,9 @@ pub struct RepoView {
     pub selected_commit: Option<String>,
     pub commit_detail: Loadable<CommitDetail>,
     pub graph_scroll: UniformListScrollHandle,
+    pub ref_scroll: UniformListScrollHandle,
+    pub detail_scroll: ScrollHandle,
+    pub finder_scroll: ScrollHandle,
     pub filter_input: Entity<TextInput>,
     pub ref_filter_input: Entity<TextInput>,
     // diff
@@ -255,6 +265,7 @@ impl RepoView {
             |this, _input, event: &InputEvent, window, cx| match event {
                 InputEvent::Changed => {
                     this.finder_selected = 0;
+                    this.finder_scroll.set_offset(gpui::Point::default());
                     cx.notify();
                 }
                 InputEvent::Cancel => this.close_finder(window, cx),
@@ -301,6 +312,9 @@ impl RepoView {
             selected_commit: None,
             commit_detail: Loadable::Idle,
             graph_scroll: UniformListScrollHandle::new(),
+            ref_scroll: UniformListScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
+            finder_scroll: ScrollHandle::new(),
             filter_input,
             ref_filter_input,
             diff: None,
@@ -455,11 +469,15 @@ impl RepoView {
             }
             Target::Pull(number) => {
                 self.tab = MainTab::Pulls;
+                // A link may point at a closed / merged item: the default "Open" filter would
+                // never list it, leaving the detail panel empty.
+                self.pulls.filter = ItemFilter::All;
                 self.load_pulls(true, cx);
                 self.select_pull(number, cx);
             }
             Target::Issue(number) => {
                 self.tab = MainTab::Issues;
+                self.issues.filter = ItemFilter::All;
                 self.load_issues(true, cx);
                 self.detail = Detail::Issue(number);
             }
@@ -702,6 +720,7 @@ impl RepoView {
     pub fn select_commit(&mut self, sha: &str, cx: &mut Context<Self>) {
         self.selected_commit = Some(sha.to_string());
         self.detail = Detail::Commit(sha.to_string());
+        self.detail_scroll.set_offset(gpui::Point::default());
         self.right_panel_open = true;
         self.diff = None;
         self.commit_detail = Loadable::Loading;
@@ -772,6 +791,7 @@ impl RepoView {
             .map(diff::parse_patch)
             .unwrap_or_default();
         let (unified, split) = build_diff_rows(&change.path, &parsed, dark);
+        let widest_chars = widest_diff_chars(&unified);
         self.diff = Some(DiffState {
             title,
             change,
@@ -779,6 +799,7 @@ impl RepoView {
             split,
             dark,
             scroll: UniformListScrollHandle::new(),
+            widest_chars,
         });
         cx.notify();
     }
@@ -969,6 +990,7 @@ impl RepoView {
     pub fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finder_open = true;
         self.finder_selected = 0;
+        self.finder_scroll.set_offset(gpui::Point::default());
         self.finder_input
             .update(cx, |input, cx| input.set_text("", cx));
         self.ensure_tree(cx);
@@ -1003,16 +1025,18 @@ impl RepoView {
     }
 
     pub fn finder_move(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.finder_results(cx, 50).len() as isize;
+        let count = self.finder_results(cx, FINDER_RESULTS).len() as isize;
         if count == 0 {
             return;
         }
         self.finder_selected = (self.finder_selected as isize + delta).clamp(0, count - 1) as usize;
+        // Rows are direct children of the finder list, so the index maps to the child.
+        self.finder_scroll.scroll_to_item(self.finder_selected);
         cx.notify();
     }
 
     pub fn finder_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let results = self.finder_results(cx, 50);
+        let results = self.finder_results(cx, FINDER_RESULTS);
         if let Some(path) = results.get(self.finder_selected).cloned() {
             self.close_finder(window, cx);
             self.tab = MainTab::Files;
@@ -1097,6 +1121,7 @@ impl RepoView {
 
     pub fn select_pull(&mut self, number: u64, cx: &mut Context<Self>) {
         self.detail = Detail::Pull(number);
+        self.detail_scroll.set_offset(gpui::Point::default());
         self.right_panel_open = true;
         self.diff = None;
         self.pull_files = Loadable::Loading;
@@ -1194,6 +1219,15 @@ fn build_open_file(path: &str, content: FileContent, dark: bool) -> OpenFile {
         lines,
         widest,
     }
+}
+
+/// Character count of the longest code line in a diff (every cell appears in the unified rows).
+fn widest_diff_chars(rows: &[DiffRow]) -> usize {
+    rows.iter()
+        .flat_map(|row| row.left.iter().chain(row.right.iter()))
+        .map(|cell| cell.text.chars().count())
+        .max()
+        .unwrap_or(0)
 }
 
 fn cell(line: &DiffLine, number: Option<u32>, spans: Vec<Span>) -> DiffCell {
