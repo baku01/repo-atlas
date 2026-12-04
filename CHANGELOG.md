@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/baku01/repo-atlas/compare/v0.1.3...v0.1.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* add GPUI scrollbars, horizontal code/diff scrolling, responsive repo layout and a redesigned ASCII banner ([12f0f34](https://github.com/baku01/repo-atlas/commit/12f0f347eb5715559d08c2938c49602b4510d891))
+
 ## [0.1.3](https://github.com/baku01/repo-atlas/compare/v0.1.2...v0.1.3) (2026-12-04)
 
 
