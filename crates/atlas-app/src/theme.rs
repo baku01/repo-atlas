@@ -1,8 +1,10 @@
 //! Color theme: modern rounded GitHub/Zed-inspired dark & light palettes with
 //! translucent window vibrancy support and gradient accent tokens.
 
-use atlas_core::settings::ThemeChoice;
-use gpui::{Global, Hsla, rgba};
+use std::sync::RwLock;
+
+use atlas_core::settings::{Settings, ThemeChoice};
+use gpui::{Global, Hsla, SharedString, rgba};
 
 fn c(hex: u32) -> Hsla {
     rgba(hex).into()
@@ -178,8 +180,33 @@ impl Theme {
     }
 }
 
-/// Native OS sans-serif UI font so controls match macOS / Windows look and feel.
-pub fn ui_font() -> &'static str {
+/// Font families chosen in Settings (`None` = platform default). Read by [`ui_font`] and
+/// [`mono_font`], which are called from many render helpers that have no `App` at hand; set by
+/// [`apply_fonts`] at startup and whenever the settings change (followed by a redraw).
+static UI_FONT: RwLock<Option<SharedString>> = RwLock::new(None);
+static CODE_FONT: RwLock<Option<SharedString>> = RwLock::new(None);
+
+fn chosen(lock: &RwLock<Option<SharedString>>) -> Option<SharedString> {
+    lock.read().ok().and_then(|font| font.clone())
+}
+
+fn store(lock: &RwLock<Option<SharedString>>, family: Option<&str>) {
+    if let Ok(mut font) = lock.write() {
+        *font = family
+            .map(str::trim)
+            .filter(|family| !family.is_empty())
+            .map(SharedString::new);
+    }
+}
+
+/// Makes the families stored in `settings` the ones used by [`ui_font`] / [`mono_font`].
+pub fn apply_fonts(settings: &Settings) {
+    store(&UI_FONT, settings.ui_font_family.as_deref());
+    store(&CODE_FONT, settings.code_font_family.as_deref());
+}
+
+/// Platform system font (used when no interface font is chosen).
+pub fn default_ui_font() -> &'static str {
     if cfg!(target_os = "macos") {
         ".AppleSystemUIFont"
     } else if cfg!(target_os = "windows") {
@@ -189,8 +216,8 @@ pub fn ui_font() -> &'static str {
     }
 }
 
-/// Monospace family used for code, hashes and diffs.
-pub fn mono_font() -> &'static str {
+/// Platform monospace font (used when no code font is chosen, and always for ASCII art).
+pub fn default_mono_font() -> &'static str {
     if cfg!(target_os = "macos") {
         "Menlo"
     } else if cfg!(target_os = "windows") {
@@ -198,6 +225,44 @@ pub fn mono_font() -> &'static str {
     } else {
         "monospace"
     }
+}
+
+/// Interface font family: the one chosen in Settings, or the system font.
+pub fn ui_font() -> SharedString {
+    chosen(&UI_FONT).unwrap_or(SharedString::new_static(default_ui_font()))
+}
+
+/// Font family for code, hashes and diffs: the one chosen in Settings, or the platform
+/// monospace font.
+pub fn mono_font() -> SharedString {
+    chosen(&CODE_FONT).unwrap_or(SharedString::new_static(default_mono_font()))
+}
+
+/// Heuristic for the code-font picker: system font lists carry no "monospace" flag, so families
+/// are recognised by name (the picker can still show every font).
+pub fn looks_monospace(family: &str) -> bool {
+    const HINTS: &[&str] = &[
+        "mono",
+        "code",
+        "consol",
+        "menlo",
+        "monaco",
+        "courier",
+        "fixed",
+        "terminal",
+        "hack",
+        "iosevka",
+        "inconsolata",
+        "cascadia",
+        "lilex",
+        "typewriter",
+        "pragmata",
+        "andale",
+        "lucida console",
+        "ocr",
+    ];
+    let family = family.to_lowercase();
+    HINTS.iter().any(|hint| family.contains(hint))
 }
 
 /// Platform-native primary keyboard shortcut label (`⌘P` on macOS, `Ctrl+P` elsewhere).
@@ -211,4 +276,26 @@ pub fn shortcut(key: &str) -> String {
 
 pub fn hex_to_hsla(hex: u32) -> Hsla {
     rgba((hex << 8) | 0xFF).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monospace_heuristic() {
+        for family in [
+            "Menlo",
+            "SF Mono",
+            "JetBrains Mono",
+            "Fira Code",
+            "Consolas",
+            "Courier New",
+        ] {
+            assert!(looks_monospace(family), "{family}");
+        }
+        for family in ["Helvetica Neue", "Inter", "Georgia", "Segoe UI"] {
+            assert!(!looks_monospace(family), "{family}");
+        }
+    }
 }

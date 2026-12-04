@@ -1500,7 +1500,13 @@ impl RepoView {
         // underneath (like Zed's editor gutter). The offset is already clamped for this frame.
         let scroll_x = self.files.file_scroll.0.borrow().base_handle.offset().x;
         let digits = file.lines.len().max(1).to_string().len().max(3) as f32;
-        let gutter_w = px((digits * size * 0.62 + 22.).round());
+        // Measured in the chosen code font (it may be wider than the usual 0.6em).
+        let text_system = cx.text_system().clone();
+        let digit_w = text_system
+            .ch_advance(text_system.resolve_font(&gpui::font(mono_font())), px(size))
+            .map(f32::from)
+            .unwrap_or(size * 0.62);
+        let gutter_w = px((digits * digit_w + 22.).round());
         // Opaque, so code scrolling under the gutter never shows through.
         let gutter_bg = t.app_bg.blend(t.panel_bg.opacity(0.55));
         range

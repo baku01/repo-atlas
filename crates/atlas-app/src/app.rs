@@ -16,8 +16,9 @@ use atlas_core::util;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, Context, Entity,
     FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton,
-    Rgba, ScrollHandle, SystemMenuType, Window, WindowControlArea, actions, div, ease_out_quint,
-    linear_color_stop, linear_gradient, prelude::*, px, transparent_black,
+    Rgba, ScrollHandle, ScrollStrategy, SharedString, SystemMenuType, UniformListScrollHandle,
+    Window, WindowControlArea, actions, div, ease_out_quint, linear_color_stop, linear_gradient,
+    prelude::*, px, transparent_black, uniform_list,
 };
 
 use crate::ascii_birds;
@@ -92,6 +93,13 @@ pub fn apply_theme(cx: &mut App) {
     cx.set_global(Theme::from_choice(choice));
 }
 
+/// Which font the Settings font picker is choosing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FontTarget {
+    Ui,
+    Code,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RepoVisibility {
     All,
@@ -150,6 +158,14 @@ pub struct AtlasApp {
     host_token: Entity<TextInput>,
     host_kind: ProviderKind,
     settings_note: Option<String>,
+    /// Open font picker in Settings (at most one at a time).
+    font_picker: Option<FontTarget>,
+    font_filter: Entity<TextInput>,
+    /// Installed font families, loaded the first time a picker opens.
+    font_names: Vec<String>,
+    /// Code picker: also list fonts that don't look monospace.
+    font_show_all: bool,
+    font_scroll: UniformListScrollHandle,
     // Dynamic API ASCII cinema hero
     ascii_scene: Option<Arc<AsciiScene>>,
     ascii_seq: usize,
@@ -178,6 +194,7 @@ impl AtlasApp {
         });
         let my_repos_filter =
             cx.new(|cx| TextInput::new("Filter your repositories…", cx).clearable(true));
+        let font_filter = cx.new(|cx| TextInput::new("Search fonts…", cx).clearable(true));
         let login_host_input = cx.new(|cx| {
             TextInput::new("Host (optional — leave blank for default)", cx).clearable(true)
         });
@@ -229,6 +246,31 @@ impl AtlasApp {
             |_this, _input, event: &InputEvent, _window, cx| {
                 if *event == InputEvent::Changed {
                     cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &font_filter,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| match event {
+                InputEvent::Changed => {
+                    this.font_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+                InputEvent::Cancel => {
+                    this.font_picker = None;
+                    cx.notify();
+                }
+                // Enter picks the first match of a search (an empty search would just select
+                // "System default", silently resetting the font).
+                InputEvent::Submit => {
+                    let searching = !this.font_filter.read(cx).text().trim().is_empty();
+                    if searching
+                        && let Some(target) = this.font_picker
+                        && let Some(choice) = this.font_choices(target, cx).into_iter().next()
+                    {
+                        this.pick_font(target, choice, cx);
+                    }
                 }
             },
         ));
@@ -307,6 +349,11 @@ impl AtlasApp {
             host_token,
             host_kind: ProviderKind::GitLab,
             settings_note: None,
+            font_picker: None,
+            font_filter,
+            font_names: Vec::new(),
+            font_show_all: false,
+            font_scroll: UniformListScrollHandle::new(),
             ascii_scene: None,
             ascii_seq: 0,
             ascii_loading: false,
@@ -1001,6 +1048,7 @@ impl AtlasApp {
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
+        self.font_picker = None;
         let active = self.active;
         self.select_tab(active, window, cx);
     }
@@ -2088,7 +2136,8 @@ impl AtlasApp {
             let text_system = cx.text_system();
             text_system
                 .ch_advance(
-                    text_system.resolve_font(&gpui::font(crate::theme::mono_font())),
+                    // The ASCII art always uses the platform monospace font (see ascii_birds).
+                    text_system.resolve_font(&gpui::font(crate::theme::default_mono_font())),
                     px(100.),
                 )
                 .map(|advance| f32::from(advance) / 100.)
@@ -2779,6 +2828,254 @@ impl AtlasApp {
             .into_any_element()
     }
 
+    // ---- font pickers ----------------------------------------------------------------------------
+
+    /// Picker entries for `target`: `None` is "System default", then installed families matching
+    /// the search (the code picker hides fonts that don't look monospace unless "All fonts").
+    fn font_choices(&self, target: FontTarget, cx: &App) -> Vec<Option<String>> {
+        let needle = self.font_filter.read(cx).text().trim().to_lowercase();
+        let mut choices = Vec::new();
+        if needle.is_empty() || "system default".contains(&needle) {
+            choices.push(None);
+        }
+        choices.extend(
+            self.font_names
+                .iter()
+                // Names starting with '.' are private system faces (e.g. `.AppleSystemUIFont`).
+                .filter(|name| !name.starts_with('.'))
+                .filter(|name| {
+                    target == FontTarget::Ui
+                        || self.font_show_all
+                        || crate::theme::looks_monospace(name)
+                })
+                .filter(|name| needle.is_empty() || name.to_lowercase().contains(&needle))
+                .map(|name| Some(name.clone())),
+        );
+        choices
+    }
+
+    fn pick_font(&mut self, target: FontTarget, family: Option<String>, cx: &mut Context<Self>) {
+        // `update_settings` re-applies the fonts and redraws every window: the change is live.
+        update_settings(cx, |s| match target {
+            FontTarget::Ui => s.ui_font_family = family,
+            FontTarget::Code => s.code_font_family = family,
+        });
+        self.font_picker = None;
+        cx.notify();
+    }
+
+    fn toggle_font_picker(
+        &mut self,
+        target: FontTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.font_picker == Some(target) {
+            self.font_picker = None;
+        } else {
+            if self.font_names.is_empty() {
+                self.font_names = cx.text_system().all_font_names();
+            }
+            self.font_picker = Some(target);
+            self.font_filter
+                .update(cx, |input, cx| input.set_text("", cx));
+            self.font_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            let handle = self.font_filter.focus_handle(cx);
+            handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Button showing the current family, rendered in that family; toggles the picker.
+    fn font_button(&self, target: FontTarget, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let settings = &cx.global::<SettingsGlobal>().0;
+        let (chosen, default_family) = match target {
+            FontTarget::Ui => (
+                settings.ui_font_family.clone(),
+                crate::theme::default_ui_font(),
+            ),
+            FontTarget::Code => (
+                settings.code_font_family.clone(),
+                crate::theme::default_mono_font(),
+            ),
+        };
+        let preview: SharedString = chosen
+            .clone()
+            .map(SharedString::from)
+            .unwrap_or(SharedString::new_static(default_family));
+        let label = match (chosen, target) {
+            (Some(family), _) => family,
+            (None, FontTarget::Ui) => "System default".to_string(),
+            (None, FontTarget::Code) => format!("System default ({default_family})"),
+        };
+        let open = self.font_picker == Some(target);
+        let hover_bg = t.panel_top;
+        div()
+            .id(match target {
+                FontTarget::Ui => "font-ui",
+                FontTarget::Code => "font-code",
+            })
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w(px(260.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if open { t.accent } else { t.border })
+            .bg(t.panel_bg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .tooltip(ui::tooltip("Choose a font"))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.toggle_font_picker(target, window, cx)
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .font_family(preview)
+                    .text_size(px(13.))
+                    .text_color(t.text)
+                    .child(label),
+            )
+            .child(file_icons::render_svg(
+                if open { "chevron_up" } else { "chevron_down" },
+                px(12.),
+                t.text_secondary,
+            ))
+            .into_any_element()
+    }
+
+    /// Search field + virtualized list (only visible rows load their font for the preview).
+    fn render_font_picker(&self, target: FontTarget, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let count = self.font_choices(target, cx).len();
+        let list: AnyElement = if count == 0 {
+            div()
+                .py(px(18.))
+                .text_center()
+                .text_size(px(12.))
+                .text_color(t.text_secondary)
+                .child("No fonts match.")
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .h(px(224.))
+                .child(scrollbar::frame(
+                    uniform_list("font-choices", count, cx.processor(Self::render_font_rows))
+                        .track_scroll(&self.font_scroll)
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(0.)),
+                    scrollbar::vertical("font-scrollbar", &self.font_scroll, t),
+                ))
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .ml(px(152.))
+            .p(px(8.))
+            .rounded(px(8.))
+            .bg(t.panel_bg)
+            .border_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w(px(0.)).child(self.font_filter.clone()))
+                    .when(target == FontTarget::Code, |d| {
+                        d.child(
+                            ui::toggle_button("font-all", "All fonts", self.font_show_all, t)
+                                .tooltip(ui::tooltip("Also list fonts that don't look monospace"))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.font_show_all = !this.font_show_all;
+                                    this.font_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_font_rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = *cx.global::<Theme>();
+        let Some(target) = self.font_picker else {
+            return Vec::new();
+        };
+        let current = {
+            let settings = &cx.global::<SettingsGlobal>().0;
+            match target {
+                FontTarget::Ui => settings.ui_font_family.clone(),
+                FontTarget::Code => settings.code_font_family.clone(),
+            }
+        };
+        let default_family = match target {
+            FontTarget::Ui => crate::theme::default_ui_font(),
+            FontTarget::Code => crate::theme::default_mono_font(),
+        };
+        let choices = self.font_choices(target, cx);
+        range
+            .filter_map(|ix| {
+                let choice = choices.get(ix)?.clone();
+                let selected = choice == current;
+                let preview: SharedString = choice
+                    .clone()
+                    .map(SharedString::from)
+                    .unwrap_or(SharedString::new_static(default_family));
+                let label = choice
+                    .clone()
+                    .unwrap_or_else(|| "System default".to_string());
+                let hover_bg = t.hover_row;
+                Some(
+                    div()
+                        .id(("font-choice", ix))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .w_full()
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(t.selected_row))
+                        .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.pick_font(target, choice.clone(), cx)
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .font_family(preview)
+                                .text_size(px(13.))
+                                .text_color(t.text)
+                                .child(label),
+                        )
+                        .when(selected, |d| {
+                            d.child(file_icons::ui_icon("check", 12., t.accent))
+                        })
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
     fn setting_row(&self, label: &str, t: &Theme, control: impl IntoElement) -> AnyElement {
         div()
             .flex()
@@ -2956,6 +3253,22 @@ impl AtlasApp {
             .gap(px(12.))
             .p(px(18.))
             .child(self.setting_row("Theme", t, theme_row))
+            .child(self.setting_row(
+                "Interface font",
+                t,
+                self.font_button(FontTarget::Ui, t, cx),
+            ))
+            .when(self.font_picker == Some(FontTarget::Ui), |d| {
+                d.child(self.render_font_picker(FontTarget::Ui, t, cx))
+            })
+            .child(self.setting_row(
+                "Code font",
+                t,
+                self.font_button(FontTarget::Code, t, cx),
+            ))
+            .when(self.font_picker == Some(FontTarget::Code), |d| {
+                d.child(self.render_font_picker(FontTarget::Code, t, cx))
+            })
             .child(self.setting_row("Code font size", t, font_row))
             .child(self.setting_row("Commits per page", t, size_row))
             .child(self.setting_row("Updates", t, update_row))

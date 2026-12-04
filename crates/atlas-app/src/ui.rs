@@ -17,21 +17,26 @@ struct TooltipView {
 impl Render for TooltipView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.global::<Theme>();
-        div().pl(px(8.)).pt(px(12.)).child(
-            div()
-                .max_w(px(340.))
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(px(8.))
-                .bg(t.panel_top)
-                .border_1()
-                .border_color(t.border)
-                .shadow_lg()
-                .text_size(px(11.))
-                .line_height(px(15.))
-                .text_color(t.text)
-                .child(self.text.clone()),
-        )
+        // Tooltips are separate views: they don't inherit the root's interface font.
+        div()
+            .pl(px(8.))
+            .pt(px(12.))
+            .font_family(crate::theme::ui_font())
+            .child(
+                div()
+                    .max_w(px(340.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .bg(t.panel_top)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(t.text)
+                    .child(self.text.clone()),
+            )
     }
 }
 

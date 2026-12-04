@@ -39,6 +39,10 @@ pub struct RecentRepo {
 pub struct Settings {
     pub theme: ThemeChoice,
     pub code_font_size: f32,
+    /// Interface font family; `None` uses the platform's system font.
+    pub ui_font_family: Option<String>,
+    /// Font family for code, diffs and hashes; `None` uses the platform's monospace font.
+    pub code_font_family: Option<String>,
     /// Access tokens keyed by host (`github.com`, `gitlab.example.org`).
     pub tokens: BTreeMap<String, String>,
     /// GitHub Enterprise / self-managed GitLab hosts.
@@ -61,6 +65,8 @@ impl Default for Settings {
         Settings {
             theme: ThemeChoice::Dark,
             code_font_size: 13.0,
+            ui_font_family: None,
+            code_font_family: None,
             tokens: BTreeMap::new(),
             hosts: Vec::new(),
             recent: Vec::new(),
@@ -208,6 +214,24 @@ mod tests {
         assert_eq!(settings.theme, ThemeChoice::Light);
         assert_eq!(settings.graph_page_size, 100);
         assert_eq!(settings.update_mode, UpdateMode::Auto);
+    }
+
+    #[test]
+    fn font_families_default_to_system_and_round_trip() {
+        // Files written before font selection existed keep the system fonts.
+        let old: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(old.ui_font_family, None);
+        assert_eq!(old.code_font_family, None);
+
+        let settings = Settings {
+            ui_font_family: Some("Inter".to_string()),
+            code_font_family: Some("JetBrains Mono".to_string()),
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&settings).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.ui_font_family.as_deref(), Some("Inter"));
+        assert_eq!(back.code_font_family.as_deref(), Some("JetBrains Mono"));
     }
 
     #[test]
