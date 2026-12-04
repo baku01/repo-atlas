@@ -1,0 +1,11 @@
+# Mirrors the flags Zed uses when building GPUI (see zed-industries/zed .cargo/config.toml).
+[env]
+MACOSX_DEPLOYMENT_TARGET = "12.0"
+
+[target.'cfg(target_os = "windows")']
+rustflags = [
+    "--cfg",
+    "windows_slim_errors",
+    "-C",
+    "target-feature=+crt-static",
+]

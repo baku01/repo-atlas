@@ -1,0 +1,2677 @@
+//! Rendering of one repository tab: header, refs panel, graph / files / reviews / issues,
+//! detail panel, diff viewer and quick file finder.
+
+use std::ops::Range;
+
+use atlas_core::diff::LineKind;
+use atlas_core::graph::GraphRow;
+use atlas_core::highlight::Span;
+use atlas_core::model::*;
+use atlas_core::util;
+use gpui::{
+    AnyElement, App, ClickEvent, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle,
+    Hsla, IntoElement, KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, ParentElement,
+    PathBuilder, Pixels, Point, Render, StatefulInteractiveElement, Styled, StyledText, Window,
+    canvas, div, fill, point, prelude::*, px, size, transparent_black, uniform_list,
+};
+
+use crate::repo::{Detail, DiffCell, DiffRow, FlatRow, Loadable, MainTab, RefKind, RepoView};
+use crate::settings_global::{SettingsGlobal, update_settings};
+use crate::theme::{Theme, hex_to_hsla, mono_font};
+use crate::ui;
+
+const ROW_H: f32 = 26.0;
+const LANE_W: f32 = 14.0;
+const MAX_LANES_SHOWN: usize = 14;
+
+enum RefRow {
+    Header(&'static str, usize),
+    Branch(usize),
+    Tag(usize),
+}
+
+fn kind_color(kind: ChangeKind, t: &Theme) -> Hsla {
+    match kind {
+        ChangeKind::Added => t.success,
+        ChangeKind::Deleted => t.danger,
+        ChangeKind::Renamed | ChangeKind::Copied => t.accent,
+        ChangeKind::Modified | ChangeKind::TypeChanged => t.warning,
+    }
+}
+
+fn state_color(state: ItemState, t: &Theme) -> Hsla {
+    match state {
+        ItemState::Open => t.success,
+        ItemState::Closed => t.danger,
+        ItemState::Merged => t.merged,
+    }
+}
+
+fn styled_line(spans: &[Span]) -> StyledText {
+    let mut text = String::new();
+    let mut highlights = Vec::new();
+    for span in spans {
+        let start = text.len();
+        text.push_str(&span.text);
+        if span.color.is_some() || span.bold || span.italic {
+            highlights.push((
+                start..text.len(),
+                HighlightStyle {
+                    color: span.color.map(hex_to_hsla),
+                    font_weight: span.bold.then_some(FontWeight::BOLD),
+                    font_style: span.italic.then_some(FontStyle::Italic),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    if text.is_empty() {
+        text.push(' ');
+    }
+    StyledText::new(text).with_highlights(highlights)
+}
+
+fn marked_text(text: &str, mark: Option<Range<usize>>, background: Hsla) -> StyledText {
+    let shown = if text.is_empty() { " " } else { text };
+    match mark {
+        Some(range) if range.end <= text.len() => StyledText::new(shown.to_string())
+            .with_highlights([(
+                range,
+                HighlightStyle {
+                    background_color: Some(background),
+                    ..Default::default()
+                },
+            )]),
+        _ => StyledText::new(shown.to_string()),
+    }
+}
+
+fn stroke(window: &mut Window, from: Point<Pixels>, to: Point<Pixels>, color: Hsla) {
+    let mut builder = PathBuilder::stroke(px(2.0));
+    builder.move_to(from);
+    builder.line_to(to);
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Paints the lane segments and the node of one graph row.
+fn graph_cell(row: GraphRow, t: Theme, lanes: bool, width: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _cx| {
+            let x_of = |column: usize| {
+                let column = column.min(MAX_LANES_SHOWN);
+                bounds.left() + px(4.0 + LANE_W * column as f32 + LANE_W / 2.0)
+            };
+            let top = bounds.top();
+            let bottom = bounds.bottom();
+            let mid = top + bounds.size.height / 2.0;
+            let column = if lanes { row.column } else { 0 };
+            if lanes {
+                for seg in &row.top {
+                    stroke(
+                        window,
+                        point(x_of(seg.from), top),
+                        point(x_of(seg.to), mid),
+                        t.lane(seg.color),
+                    );
+                }
+                for seg in &row.bottom {
+                    stroke(
+                        window,
+                        point(x_of(seg.from), mid),
+                        point(x_of(seg.to), bottom),
+                        t.lane(seg.color),
+                    );
+                }
+            }
+            let color = t.lane(row.color);
+            let node = gpui::Bounds::centered_at(point(x_of(column), mid), size(px(10.), px(10.)));
+            if row.is_merge && lanes {
+                window.paint_quad(
+                    fill(node, t.app_bg)
+                        .corner_radii(px(5.))
+                        .border_widths(px(2.))
+                        .border_color(color),
+                );
+            } else {
+                window.paint_quad(fill(node, color).corner_radii(px(5.)));
+            }
+        },
+    )
+    .w(px(width))
+    .h(px(ROW_H))
+    .flex_none()
+}
+
+impl RepoView {
+    fn ref_rows(&self, cx: &App) -> Vec<RefRow> {
+        let needle = self.ref_filter_input.read(cx).text().trim().to_lowercase();
+        let matches = |name: &str| needle.is_empty() || name.to_lowercase().contains(&needle);
+        let branches: Vec<usize> = (0..self.branches.len())
+            .filter(|i| matches(&self.branches[*i].name))
+            .collect();
+        let tags: Vec<usize> = (0..self.tags.len())
+            .filter(|i| matches(&self.tags[*i].name))
+            .collect();
+        let mut rows = Vec::with_capacity(branches.len() + tags.len() + 2);
+        rows.push(RefRow::Header("BRANCHES", branches.len()));
+        rows.extend(branches.into_iter().map(RefRow::Branch));
+        rows.push(RefRow::Header("TAGS", tags.len()));
+        rows.extend(tags.into_iter().map(RefRow::Tag));
+        rows
+    }
+
+    fn open_in_browser_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tooltip_text: &'static str,
+        url: String,
+        t: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        ui::ghost_button(id, label, t)
+            .tooltip(ui::tooltip(tooltip_text))
+            .on_click(cx.listener(move |_this, _: &ClickEvent, _window, cx| {
+                cx.open_url(&url);
+            }))
+            .into_any_element()
+    }
+
+    // ---- header ----------------------------------------------------------------------------
+
+    fn render_header(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let info = self.info.ready();
+        let (stars, forks) = info.map(|i| (i.stars, i.forks)).unwrap_or((0, 0));
+        let rate = self.provider.rate_limit();
+        let favorite = cx
+            .global::<SettingsGlobal>()
+            .0
+            .is_favorite(&self.repo.web_url());
+        let url = self.repo.web_url();
+        let fav_url = url.clone();
+        let current_ref = self.current_ref.clone();
+        let detail_open = self.right_panel_open;
+        let detail_accent_soft = t.accent_soft;
+        let detail_text_accent = t.text_accent;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(44.))
+            .px(px(12.))
+            .bg(t.toolbar_bg)
+            .border_b_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .flex_none()
+                    .max_w(px(230.))
+                    .truncate()
+                    .child(self.title()),
+            )
+            .when(info.map(|i| i.is_private).unwrap_or(false), |d| {
+                d.child(ui::chip("private", t.accent_soft, t.text_accent))
+            })
+            .when(info.map(|i| i.archived).unwrap_or(false), |d| {
+                d.child(ui::chip("archived", t.panel_top, t.text_secondary))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(t.text_secondary)
+                    .child(info.map(|i| i.description.clone()).unwrap_or_default()),
+            )
+            .child(
+                div()
+                    .id("hdr-ref")
+                    .flex_none()
+                    .tooltip(ui::tooltip(format!("Active ref: {current_ref}")))
+                    .child(ui::chip_truncated(
+                        format!("ref: {current_ref}"),
+                        t.accent_soft,
+                        t.text_accent,
+                        160.,
+                    )),
+            )
+            .when(info.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(px(12.))
+                        .text_color(t.text_secondary)
+                        .child(format!("★ {stars}  ⑂ {forks}")),
+                )
+            })
+            .when_some(rate, |d, r| {
+                let low = r.remaining < 10;
+                d.child(
+                    div()
+                        .id("hdr-rate")
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(px(11.))
+                        .text_color(if low { t.warning } else { t.text_disabled })
+                        .tooltip(ui::tooltip(format!(
+                            "API rate limit: {} of {} requests remaining",
+                            r.remaining, r.limit
+                        )))
+                        .child(format!("API {}/{}", r.remaining, r.limit)),
+                )
+            })
+            .child(
+                ui::ghost_button("hdr-fav", if favorite { "★" } else { "☆" }, t)
+                    .w(px(28.))
+                    .px(px(0.))
+                    .text_size(px(14.))
+                    .when(favorite, |d| d.text_color(t.warning))
+                    .tooltip(ui::tooltip(if favorite {
+                        "Remove from favorites"
+                    } else {
+                        "Add to favorites"
+                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        let key = fav_url.clone();
+                        let was_fav = cx.global::<SettingsGlobal>().0.is_favorite(&key);
+                        update_settings(cx, |s| s.toggle_favorite(&key));
+                        this.show_toast(
+                            if was_fav {
+                                "Removed from favorites"
+                            } else {
+                                "Added to favorites"
+                            },
+                            false,
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                ui::ghost_button("hdr-find", "Find", t)
+                    .tooltip(ui::tooltip("Quick file finder (Cmd/Ctrl+P)"))
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_finder(window, cx)
+                        }),
+                    ),
+            )
+            .child(
+                ui::ghost_button("hdr-refresh", "Refresh", t)
+                    .tooltip(ui::tooltip("Refresh repository (Cmd/Ctrl+R)"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.refresh(cx);
+                        this.show_toast("Refreshing repository…", false, cx);
+                    })),
+            )
+            .child(self.open_in_browser_button(
+                "hdr-browser",
+                "Browser",
+                "Open repository in browser",
+                url,
+                t,
+                cx,
+            ))
+            .child(
+                ui::ghost_button("hdr-detail", "Details", t)
+                    .when(detail_open, |d| {
+                        d.bg(detail_accent_soft).text_color(detail_text_accent)
+                    })
+                    .tooltip(ui::tooltip(if detail_open {
+                        "Hide details panel"
+                    } else {
+                        "Show details panel"
+                    }))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.right_panel_open = !this.right_panel_open;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    // ---- left panel --------------------------------------------------------------------------
+
+    fn render_left(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let count = self.ref_rows(cx).len();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(236.))
+            .h_full()
+            .overflow_hidden()
+            .bg(t.panel_bg)
+            .border_r_1()
+            .border_color(t.border)
+            .child(ui::heading("REFERENCES", t))
+            .child(
+                div()
+                    .px(px(8.))
+                    .pb(px(8.))
+                    .overflow_hidden()
+                    .child(self.ref_filter_input.clone()),
+            )
+            .child(match &self.branches_state {
+                Loadable::Failed(message) => ui::empty_state(message.clone(), t).into_any_element(),
+                _ => uniform_list("refs", count, cx.processor(Self::render_ref_rows))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .into_any_element(),
+            })
+            .into_any_element()
+    }
+
+    fn render_ref_rows(
+        &mut self,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = *cx.global::<Theme>();
+        let rows = self.ref_rows(cx);
+        let gitlab = self.is_gitlab();
+        range
+            .filter_map(|ix| {
+                let row = rows.get(ix)?;
+                Some(match row {
+                    RefRow::Header(label, count) => div()
+                        .id(("ref-header", ix))
+                        .flex()
+                        .items_center()
+                        .h(px(26.))
+                        .px(px(10.))
+                        .when(ix > 0, |d| d.border_t_1().border_color(t.border_subtle))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_secondary)
+                        .child(format!("{label} ({count})"))
+                        .into_any_element(),
+                    RefRow::Branch(bi) => {
+                        let branch = &self.branches[*bi];
+                        let name = branch.name.clone();
+                        let shown = self.graph_refs.contains(&branch.name);
+                        let current = self.current_ref == branch.name;
+                        let (toggle_name, solo_name) = (name.clone(), name.clone());
+                        let checked = shown || gitlab;
+                        div()
+                            .id(("ref-branch", ix))
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(26.))
+                            .px(px(10.))
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .when(current, |d| {
+                                d.bg(t.selected_row).child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left_0()
+                                        .w(px(2.))
+                                        .bg(t.accent),
+                                )
+                            })
+                            .when(!current, |d| d.hover(move |s| s.bg(t.hover_row)))
+                            .active(move |s| s.bg(t.selected_row))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.set_ref(&name, cx);
+                            }))
+                            .child(
+                                div()
+                                    .id(("ref-toggle", ix))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(14.))
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(if gitlab {
+                                        t.text_disabled
+                                    } else if checked {
+                                        t.accent
+                                    } else {
+                                        t.border
+                                    })
+                                    .when(checked, |d| d.bg(t.accent))
+                                    .text_size(px(9.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text_on_accent)
+                                    .tooltip(ui::tooltip(if gitlab {
+                                        "All branches shown on GitLab"
+                                    } else if shown {
+                                        "Hide branch from graph"
+                                    } else {
+                                        "Show branch in graph"
+                                    }))
+                                    .when(checked, |d| d.child("✓"))
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_graph_ref(&toggle_name, cx);
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(if current {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if current { t.text } else { t.text_normal })
+                                    .child(branch.name.clone()),
+                            )
+                            .when(branch.is_default, |d| {
+                                d.child(ui::chip("default", t.accent_soft, t.text_accent))
+                            })
+                            .when(branch.protected, |d| {
+                                d.child(
+                                    div()
+                                        .id(("ref-lock", ix))
+                                        .flex_none()
+                                        .tooltip(ui::tooltip("Protected branch"))
+                                        .child(ui::chip("🔒", t.panel_top, t.text_secondary)),
+                                )
+                            })
+                            .when(!gitlab, |d| {
+                                d.child(
+                                    div()
+                                        .id(("ref-solo", ix))
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(17.))
+                                        .px(px(5.))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .bg(t.panel_raised)
+                                        .text_size(px(10.))
+                                        .text_color(t.text_secondary)
+                                        .cursor_pointer()
+                                        .tooltip(ui::tooltip("Show only this branch in graph"))
+                                        .hover(move |s| {
+                                            s.bg(t.panel_top)
+                                                .text_color(t.text)
+                                                .border_color(t.accent)
+                                        })
+                                        .active(move |s| s.bg(t.selected_row))
+                                        .child("solo")
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.solo_graph_ref(&solo_name, cx);
+                                            },
+                                        )),
+                                )
+                            })
+                            .into_any_element()
+                    }
+                    RefRow::Tag(ti) => {
+                        let tag = &self.tags[*ti];
+                        let (name, sha) = (tag.name.clone(), tag.sha.clone());
+                        let current = self.current_ref == tag.name;
+                        div()
+                            .id(("ref-tag", ix))
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(26.))
+                            .px(px(10.))
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .when(current, |d| {
+                                d.bg(t.selected_row).child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left_0()
+                                        .w(px(2.))
+                                        .bg(t.accent),
+                                )
+                            })
+                            .when(!current, |d| d.hover(move |s| s.bg(t.hover_row)))
+                            .active(move |s| s.bg(t.selected_row))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.set_ref(&name, cx);
+                                this.tab = MainTab::Graph;
+                                this.select_commit(&sha, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .text_color(t.warning)
+                                    .child("◆"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(if current {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if current { t.text } else { t.text_normal })
+                                    .child(tag.name.clone()),
+                            )
+                            .into_any_element()
+                    }
+                })
+            })
+            .collect()
+    }
+
+    // ---- center ------------------------------------------------------------------------------
+
+    fn tab_button(&self, tab: MainTab, label: String, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let active = self.tab == tab;
+        let id: &'static str = match tab {
+            MainTab::Graph => "tab-graph",
+            MainTab::Files => "tab-files",
+            MainTab::Pulls => "tab-pulls",
+            MainTab::Issues => "tab-issues",
+        };
+        let hover = t.toolbar_hover;
+        let selected = t.selected_row;
+        let text = t.text;
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .h_full()
+            .px(px(14.))
+            .text_size(px(12.))
+            .font_weight(if active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .text_color(if active { t.text } else { t.text_secondary })
+            .border_b_2()
+            .border_color(if active {
+                t.accent
+            } else {
+                transparent_black()
+            })
+            .hover(move |s| s.bg(hover).text_color(text))
+            .active(move |s| s.bg(selected))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| this.set_tab(tab, cx)))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_center(&self, t: &Theme, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let review = self.repo.kind.review_noun().to_string();
+        let tabs = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(34.))
+            .bg(t.toolbar_bg)
+            .border_b_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .child(
+                ui::ghost_button(
+                    "toggle-left",
+                    if self.left_panel_open { "◀" } else { "▶" },
+                    t,
+                )
+                .ml(px(6.))
+                .mr(px(4.))
+                .size(px(24.))
+                .px(px(0.))
+                .tooltip(ui::tooltip(if self.left_panel_open {
+                    "Hide references panel"
+                } else {
+                    "Show references panel"
+                }))
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.left_panel_open = !this.left_panel_open;
+                    cx.notify();
+                })),
+            )
+            .child(self.tab_button(MainTab::Graph, "Graph".to_string(), t, cx))
+            .child(self.tab_button(MainTab::Files, "Files".to_string(), t, cx))
+            .child(self.tab_button(MainTab::Pulls, review, t, cx))
+            .child(self.tab_button(MainTab::Issues, "Issues".to_string(), t, cx));
+        let content = if self.diff.is_some() {
+            self.render_diff(t, cx)
+        } else {
+            match self.tab {
+                MainTab::Graph => self.render_graph(t, window, cx),
+                MainTab::Files => self.render_files(t, cx),
+                MainTab::Pulls => self.render_pulls(t, cx),
+                MainTab::Issues => self.render_issues(t, cx),
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .overflow_hidden()
+            .child(tabs)
+            .child(content)
+            .into_any_element()
+    }
+
+    // ---- graph ---------------------------------------------------------------------------------
+
+    fn render_graph(&self, t: &Theme, _window: &Window, cx: &Context<Self>) -> AnyElement {
+        let loaded = self.commits.len();
+        let shown = self.visible.len();
+        let status = if self.is_filtering() {
+            format!("{shown} of {loaded} commits match")
+        } else {
+            format!("{loaded} commits")
+        };
+        let error = self.logs.values().find_map(|l| l.error.clone());
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(10.))
+            .h(px(40.))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(140.))
+                    .max_w(px(320.))
+                    .overflow_hidden()
+                    .child(self.filter_input.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(t.text_secondary)
+                    .child(if self.is_gitlab() {
+                        format!("{status} · all branches")
+                    } else {
+                        format!("{status} · {} ref(s)", self.graph_refs.len())
+                    }),
+            )
+            .when(self.commits_loading(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(px(11.))
+                        .text_color(t.text_accent)
+                        .child("loading…"),
+                )
+            })
+            .when(self.can_load_more_commits(), |d| {
+                d.child(
+                    ui::button("graph-more", "Load older", t)
+                        .tooltip(ui::tooltip("Load older commits"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.load_more_commits(cx)
+                        })),
+                )
+            });
+        let body = if let Some(message) = error.filter(|_| self.commits.is_empty()) {
+            ui::empty_state(message, t).into_any_element()
+        } else if self.commits.is_empty() && self.commits_loading() {
+            ui::empty_state("Loading commits…", t).into_any_element()
+        } else if self.visible.is_empty() {
+            ui::empty_state("No commits match the filter.", t).into_any_element()
+        } else {
+            uniform_list(
+                "commits",
+                self.visible.len(),
+                cx.processor(Self::render_commit_rows),
+            )
+            .track_scroll(&self.graph_scroll)
+            .flex_1()
+            .min_h(px(0.))
+            .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(toolbar)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_commit_rows(
+        &mut self,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = *cx.global::<Theme>();
+        let now = util::now_epoch();
+        let lanes = !self.is_filtering();
+        let width = if lanes {
+            self.graph.max_width.min(MAX_LANES_SHOWN + 1) as f32 * LANE_W + 8.0
+        } else {
+            26.0
+        };
+        range
+            .filter_map(|ix| {
+                let commit_index = *self.visible.get(ix)?;
+                let commit = self.commits.get(commit_index)?;
+                let row = self.graph.rows.get(commit_index)?.clone();
+                let selected = self.selected_commit.as_deref() == Some(commit.sha.as_str());
+                let sha = commit.sha.clone();
+                let labels = self.ref_labels.get(&commit.sha);
+                let author = commit.author.display().to_string();
+                let author_color = ui::author_color(&author, &t);
+                let initials = commit.author.initials();
+                let mut chips: Vec<AnyElement> = Vec::new();
+                if let Some(labels) = labels {
+                    for label in labels.iter().take(3) {
+                        let (bg, fg) = match label.kind {
+                            RefKind::Branch if label.is_default => (t.accent, t.text_on_accent),
+                            RefKind::Branch => (t.lane_soft(row.color), t.text),
+                            RefKind::Tag => (t.panel_top, t.warning),
+                        };
+                        chips.push(
+                            ui::chip_truncated(label.name.clone(), bg, fg, 120.).into_any_element(),
+                        );
+                    }
+                    if labels.len() > 3 {
+                        chips.push(
+                            ui::chip(
+                                format!("+{}", labels.len() - 3),
+                                t.panel_top,
+                                t.text_secondary,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+                Some(
+                    div()
+                        .id(("commit", ix))
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(ROW_H))
+                        .w_full()
+                        .pr(px(10.))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .when(selected, |d| {
+                            d.bg(t.selected_row).child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(2.))
+                                    .bg(t.accent),
+                            )
+                        })
+                        .when(!selected, |d| d.hover(move |s| s.bg(t.hover_row)))
+                        .active(move |s| s.bg(t.selected_row))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.select_commit(&sha, cx);
+                        }))
+                        .child(graph_cell(row, t, lanes, width))
+                        .when(!chips.is_empty(), |d| {
+                            d.child(div().flex().flex_none().gap(px(4.)).children(chips))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(t.text)
+                                .child(commit.summary().to_string()),
+                        )
+                        .child(ui::avatar(initials, author_color, 16.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(116.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(author),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(64.))
+                                .text_right()
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(util::relative_time(now, commit.time)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(56.))
+                                .text_right()
+                                .font_family(mono_font())
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(commit.short_sha().to_string()),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    // ---- files ---------------------------------------------------------------------------------
+
+    fn render_files(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let tree = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(240.))
+            .h_full()
+            .overflow_hidden()
+            .border_r_1()
+            .border_color(t.border)
+            .bg(t.panel_bg)
+            .child(match self.files.dirs.get("") {
+                None | Some(Loadable::Loading) | Some(Loadable::Idle) => {
+                    ui::empty_state("Loading files…", t).into_any_element()
+                }
+                Some(Loadable::Failed(message)) => {
+                    ui::empty_state(message.clone(), t).into_any_element()
+                }
+                Some(Loadable::Ready(_)) => uniform_list(
+                    "tree",
+                    self.files.flat.len(),
+                    cx.processor(Self::render_tree_rows),
+                )
+                .track_scroll(&self.files.tree_scroll)
+                .flex_1()
+                .min_h(px(0.))
+                .into_any_element(),
+            });
+        div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(tree)
+            .child(self.render_file_view(t, cx))
+            .into_any_element()
+    }
+
+    fn render_tree_rows(
+        &mut self,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = *cx.global::<Theme>();
+        range
+            .filter_map(|ix| {
+                let row: &FlatRow = self.files.flat.get(ix)?;
+                let path = row.path.clone();
+                let selected = self.files.selected.as_deref() == Some(row.path.as_str());
+                let (icon, color) = match row.kind {
+                    EntryKind::Dir => (if row.expanded { "▾" } else { "▸" }, t.text_secondary),
+                    EntryKind::Submodule => ("◈", t.warning),
+                    EntryKind::Symlink => ("↪", t.text_secondary),
+                    EntryKind::File => (" ", t.text_secondary),
+                };
+                let kind = row.kind;
+                Some(
+                    div()
+                        .id(("tree-row", ix))
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .h(px(24.))
+                        .pl(px(8. + row.depth as f32 * 14.))
+                        .pr(px(8.))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .when(selected, |d| {
+                            d.bg(t.selected_row).child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(2.))
+                                    .bg(t.accent),
+                            )
+                        })
+                        .when(!selected, |d| d.hover(move |s| s.bg(t.hover_row)))
+                        .active(move |s| s.bg(t.selected_row))
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _window, cx| match kind {
+                                EntryKind::Dir => this.toggle_dir(&path, cx),
+                                EntryKind::File | EntryKind::Symlink => this.open_file(&path, cx),
+                                EntryKind::Submodule => {}
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .w(px(12.))
+                                .text_size(px(10.))
+                                .text_color(color)
+                                .child(icon),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(if row.kind == EntryKind::Dir || selected {
+                                    t.text
+                                } else {
+                                    t.text_normal
+                                })
+                                .child(row.name.clone()),
+                        )
+                        .when(row.loading, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(10.))
+                                    .text_color(t.text_disabled)
+                                    .child("…"),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    fn render_file_view(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let shell = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .overflow_hidden();
+        match &self.files.file {
+            Loadable::Idle => shell
+                .child(ui::empty_state(
+                    "Select a file to view it. Press Ctrl/Cmd+P to search by name.",
+                    t,
+                ))
+                .into_any_element(),
+            Loadable::Loading => shell
+                .child(ui::empty_state("Loading file…", t))
+                .into_any_element(),
+            Loadable::Failed(message) => shell
+                .child(ui::empty_state(message.clone(), t))
+                .into_any_element(),
+            Loadable::Ready(file) => {
+                let url = self.repo.blob_url(&self.current_ref, &file.path);
+                let copy_path = file.path.clone();
+                let header = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(36.))
+                    .px(px(12.))
+                    .bg(t.panel_bg)
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(mono_font())
+                            .text_size(px(12.))
+                            .text_color(t.text)
+                            .child(file.path.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(11.))
+                            .text_color(t.text_secondary)
+                            .child(format!(
+                                "{} · {} · {} lines",
+                                file.language,
+                                util::human_size(file.size),
+                                file.lines.len()
+                            )),
+                    )
+                    .child(
+                        ui::ghost_button("file-copy", "Copy path", t)
+                            .tooltip(ui::tooltip("Copy file path to clipboard"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                                this.show_toast("File path copied", false, cx);
+                            })),
+                    )
+                    .child(self.open_in_browser_button(
+                        "file-browser",
+                        "Browser",
+                        "Open this file in the browser",
+                        url,
+                        t,
+                        cx,
+                    ));
+                let body = if file.binary {
+                    ui::empty_state(
+                        format!(
+                            "Binary file ({}) — not shown. Use \"Browser\" to view it on the web.",
+                            util::human_size(file.size)
+                        ),
+                        t,
+                    )
+                    .into_any_element()
+                } else {
+                    let list = uniform_list(
+                        "lines",
+                        file.lines.len(),
+                        cx.processor(Self::render_line_rows),
+                    )
+                    .track_scroll(&self.files.file_scroll)
+                    .with_width_from_item(Some(file.widest))
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                    .flex_1()
+                    .min_h(px(0.));
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_hidden()
+                        .when(file.truncated, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(12.))
+                                    .py(px(5.))
+                                    .bg(t.warning.opacity(0.18))
+                                    .border_b_1()
+                                    .border_color(t.warning.opacity(0.35))
+                                    .text_size(px(11.))
+                                    .text_color(t.text)
+                                    .child("File truncated: it is larger than the viewer limit."),
+                            )
+                        })
+                        .child(list)
+                        .into_any_element()
+                };
+                shell.child(header).child(body).into_any_element()
+            }
+        }
+    }
+
+    fn render_line_rows(
+        &mut self,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = *cx.global::<Theme>();
+        let size = cx.global::<SettingsGlobal>().0.code_font_size;
+        let Loadable::Ready(file) = &self.files.file else {
+            return Vec::new();
+        };
+        range
+            .filter_map(|ix| {
+                let spans = file.lines.get(ix)?;
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(size + 6.))
+                        .font_family(mono_font())
+                        .text_size(px(size))
+                        .text_color(t.text_normal)
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_end()
+                                .h_full()
+                                .w(px(56.))
+                                .pr(px(10.))
+                                .mr(px(10.))
+                                .bg(t.panel_bg.opacity(0.55))
+                                .border_r_1()
+                                .border_color(t.border_subtle)
+                                .text_color(t.text_disabled)
+                                .child((ix + 1).to_string()),
+                        )
+                        .child(styled_line(spans))
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    // ---- diff ----------------------------------------------------------------------------------
+
+    fn render_diff(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let Some(diff) = &self.diff else {
+            return div().into_any_element();
+        };
+        let split = cx.global::<SettingsGlobal>().0.side_by_side_diff;
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(36.))
+            .px(px(12.))
+            .bg(t.panel_bg)
+            .border_b_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .child(ui::chip(
+                diff.change.kind.letter(),
+                kind_color(diff.change.kind, t).opacity(0.25),
+                kind_color(diff.change.kind, t),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .font_family(mono_font())
+                    .text_size(px(12.))
+                    .text_color(t.text)
+                    .child(diff.title.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .child(
+                        div()
+                            .text_color(t.success)
+                            .child(format!("+{}", diff.change.additions)),
+                    )
+                    .child(
+                        div()
+                            .text_color(t.danger)
+                            .child(format!("−{}", diff.change.deletions)),
+                    ),
+            )
+            .child(
+                ui::button(
+                    "diff-mode",
+                    if split { "Unified" } else { "Side by side" },
+                    t,
+                )
+                .tooltip(ui::tooltip("Switch diff layout"))
+                .on_click(cx.listener(|_this, _: &ClickEvent, _window, cx| {
+                    let current = cx.global::<SettingsGlobal>().0.side_by_side_diff;
+                    update_settings(cx, |s| s.side_by_side_diff = !current);
+                })),
+            )
+            .child(
+                ui::button("diff-close", "Close", t)
+                    .tooltip(ui::tooltip("Close diff (Esc)"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.close_diff(cx))),
+            );
+        let rows_len = if split {
+            diff.split.len()
+        } else {
+            diff.unified.len()
+        };
+        let body = if diff.change.binary {
+            ui::empty_state("Binary file — no textual diff available.", t).into_any_element()
+        } else if diff.change.patch.is_none() {
+            ui::empty_state(
+                "The provider did not return a diff for this file (too large or unchanged content). Use \"Open in browser\".",
+                t,
+            )
+            .into_any_element()
+        } else if rows_len == 0 {
+            ui::empty_state("No textual changes (mode or rename only).", t).into_any_element()
+        } else {
+            uniform_list("diff-rows", rows_len, cx.processor(Self::render_diff_rows))
+                .track_scroll(&diff.scroll)
+                .flex_1()
+                .min_h(px(0.))
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn diff_cell(&self, cell: Option<&DiffCell>, t: &Theme, ix: usize, side: usize) -> AnyElement {
+        let base = div()
+            .id((if side == 0 { "diff-l" } else { "diff-r" }, ix))
+            .flex()
+            .flex_1()
+            .items_center()
+            .min_w(px(0.))
+            .h_full()
+            .overflow_hidden();
+        let Some(cell) = cell else {
+            return base.bg(t.panel_bg.opacity(0.65)).into_any_element();
+        };
+        let (background, word, sign, sign_color) = match cell.kind {
+            LineKind::Add => (t.added_line, t.added_word, "+", t.success),
+            LineKind::Del => (t.deleted_line, t.deleted_word, "-", t.danger),
+            _ => (
+                transparent_black(),
+                transparent_black(),
+                " ",
+                t.text_disabled,
+            ),
+        };
+        base.bg(background)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_end()
+                    .h_full()
+                    .w(px(48.))
+                    .pr(px(8.))
+                    .border_r_1()
+                    .border_color(t.border_subtle)
+                    .text_color(t.text_disabled)
+                    .child(cell.number.map(|n| n.to_string()).unwrap_or_default()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(sign_color)
+                    .child(sign),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .whitespace_nowrap()
+                    .child(marked_text(&cell.text, cell.mark.clone(), word)),
+            )
+            .into_any_element()
+    }
+
+    fn render_diff_rows(
+        &mut self,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = *cx.global::<Theme>();
+        let split = cx.global::<SettingsGlobal>().0.side_by_side_diff;
+        let font = cx.global::<SettingsGlobal>().0.code_font_size;
+        let Some(diff) = &self.diff else {
+            return Vec::new();
+        };
+        let rows: &Vec<DiffRow> = if split { &diff.split } else { &diff.unified };
+        range
+            .filter_map(|ix| {
+                let row = rows.get(ix)?;
+                let line = div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .h(px(font + 6.))
+                    .font_family(mono_font())
+                    .text_size(px(font))
+                    .text_color(t.text_normal)
+                    .overflow_hidden();
+                if let Some(header) = &row.header {
+                    return Some(
+                        line.bg(t.accent_soft)
+                            .px(px(10.))
+                            .border_y_1()
+                            .border_color(t.border_subtle)
+                            .text_color(t.text_accent)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .child(header.clone()),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                Some(if split {
+                    line.child(self.diff_cell(row.left.as_ref(), &t, ix, 0))
+                        .child(div().flex_none().w(px(1.)).h_full().bg(t.border))
+                        .child(self.diff_cell(row.right.as_ref(), &t, ix, 1))
+                        .into_any_element()
+                } else {
+                    let cell = row.left.as_ref().or(row.right.as_ref());
+                    line.child(self.diff_cell(cell, &t, ix, 0))
+                        .into_any_element()
+                })
+            })
+            .collect()
+    }
+
+    // ---- pull requests & issues --------------------------------------------------------------------
+
+    fn filter_chips(&self, pulls: bool, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let current = if pulls {
+            self.pulls.filter
+        } else {
+            self.issues.filter
+        };
+        let accent = t.accent;
+        let hover_bg = t.panel_top;
+        let active_bg = t.selected_row;
+        let text = t.text;
+        let mut row = div().flex().flex_none().gap(px(6.));
+        for (filter, label, id) in [
+            (ItemFilter::Open, "Open", 0usize),
+            (ItemFilter::Closed, "Closed", 1),
+            (ItemFilter::All, "All", 2),
+        ] {
+            let active = current == filter;
+            let element_id = (if pulls { "pull-filter" } else { "issue-filter" }, id);
+            row = row.child(
+                div()
+                    .id(element_id)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .px(px(10.))
+                    .h(px(24.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(if active { t.accent } else { t.border })
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
+                    .bg(if active { t.accent } else { t.panel_raised })
+                    .text_color(if active {
+                        t.text_on_accent
+                    } else {
+                        t.text_normal
+                    })
+                    .when(active, |d| {
+                        d.hover(move |s| s.bg(accent.opacity(0.88)))
+                            .active(move |s| s.bg(accent.opacity(0.76)))
+                    })
+                    .when(!active, |d| {
+                        d.hover(move |s| s.bg(hover_bg).text_color(text))
+                            .active(move |s| s.bg(active_bg))
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        if pulls {
+                            this.pulls.filter = filter;
+                            this.load_pulls(true, cx);
+                        } else {
+                            this.issues.filter = filter;
+                            this.load_issues(true, cx);
+                        }
+                    })),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn render_pulls(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let noun = self.repo.kind.review_noun();
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(10.))
+            .h(px(40.))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .overflow_hidden()
+            .child(self.filter_chips(true, t, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(t.text_secondary)
+                    .child(format!(
+                        "{} {} loaded",
+                        self.pulls.items.len(),
+                        noun.to_lowercase()
+                    )),
+            )
+            .when(self.pulls.next_page.is_some(), |d| {
+                d.child(ui::button("pulls-more", "Load more", t).on_click(
+                    cx.listener(|this, _: &ClickEvent, _window, cx| this.load_pulls(false, cx)),
+                ))
+            });
+        let body = if let Some(error) = &self.pulls.error {
+            ui::empty_state(error.clone(), t).into_any_element()
+        } else if self.pulls.loading && self.pulls.items.is_empty() {
+            ui::empty_state("Loading…", t).into_any_element()
+        } else if self.pulls.items.is_empty() {
+            ui::empty_state(format!("No {} found.", noun.to_lowercase()), t).into_any_element()
+        } else {
+            uniform_list(
+                "pulls",
+                self.pulls.items.len(),
+                cx.processor(Self::render_pull_rows),
+            )
+            .flex_1()
+            .min_h(px(0.))
+            .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(toolbar)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_pull_rows(
+        &mut self,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = *cx.global::<Theme>();
+        let now = util::now_epoch();
+        range
+            .filter_map(|ix| {
+                let pr = self.pulls.items.get(ix)?;
+                let number = pr.number;
+                let selected = self.detail == Detail::Pull(number);
+                let label = if pr.draft {
+                    "Draft".to_string()
+                } else {
+                    pr.state.label().to_string()
+                };
+                Some(
+                    div()
+                        .id(("pull", ix))
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(34.))
+                        .px(px(12.))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .when(selected, |d| {
+                            d.bg(t.selected_row).child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(2.))
+                                    .bg(t.accent),
+                            )
+                        })
+                        .when(!selected, |d| d.hover(move |s| s.bg(t.hover_row)))
+                        .active(move |s| s.bg(t.selected_row))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.select_pull(number, cx);
+                        }))
+                        .child(ui::chip(
+                            label,
+                            state_color(pr.state, &t).opacity(0.25),
+                            state_color(pr.state, &t),
+                        ))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(mono_font())
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(format!("#{number}")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(t.text)
+                                .child(pr.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(190.))
+                                .truncate()
+                                .font_family(mono_font())
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(format!(
+                                    "{} → {}",
+                                    util::truncate_chars(&pr.source_branch, 18),
+                                    util::truncate_chars(&pr.target_branch, 12)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(104.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(pr.author.display().to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(64.))
+                                .text_right()
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(util::relative_time(now, pr.updated_at)),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    fn render_issues(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(10.))
+            .h(px(40.))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .overflow_hidden()
+            .child(self.filter_chips(false, t, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(t.text_secondary)
+                    .child(format!("{} issues loaded", self.issues.items.len())),
+            )
+            .when(self.issues.next_page.is_some(), |d| {
+                d.child(ui::button("issues-more", "Load more", t).on_click(
+                    cx.listener(|this, _: &ClickEvent, _window, cx| this.load_issues(false, cx)),
+                ))
+            });
+        let body = if let Some(error) = &self.issues.error {
+            ui::empty_state(error.clone(), t).into_any_element()
+        } else if self.issues.loading && self.issues.items.is_empty() {
+            ui::empty_state("Loading…", t).into_any_element()
+        } else if self.issues.items.is_empty() {
+            ui::empty_state("No issues found.", t).into_any_element()
+        } else {
+            uniform_list(
+                "issues",
+                self.issues.items.len(),
+                cx.processor(Self::render_issue_rows),
+            )
+            .flex_1()
+            .min_h(px(0.))
+            .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(toolbar)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_issue_rows(
+        &mut self,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = *cx.global::<Theme>();
+        let now = util::now_epoch();
+        range
+            .filter_map(|ix| {
+                let issue = self.issues.items.get(ix)?;
+                let number = issue.number;
+                let selected = self.detail == Detail::Issue(number);
+                Some(
+                    div()
+                        .id(("issue", ix))
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(34.))
+                        .px(px(12.))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .when(selected, |d| {
+                            d.bg(t.selected_row).child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(2.))
+                                    .bg(t.accent),
+                            )
+                        })
+                        .when(!selected, |d| d.hover(move |s| s.bg(t.hover_row)))
+                        .active(move |s| s.bg(t.selected_row))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.detail = Detail::Issue(number);
+                            this.right_panel_open = true;
+                            cx.notify();
+                        }))
+                        .child(ui::chip(
+                            issue.state.label(),
+                            state_color(issue.state, &t).opacity(0.25),
+                            state_color(issue.state, &t),
+                        ))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(mono_font())
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(format!("#{number}")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(t.text)
+                                .child(issue.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(104.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(issue.author.display().to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(64.))
+                                .text_right()
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(util::relative_time(now, issue.updated_at)),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    // ---- right (detail) panel ------------------------------------------------------------------------
+
+    fn render_right(&self, t: &Theme, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let width = if window.viewport_size().width < px(1080.) {
+            px(310.)
+        } else {
+            px(350.)
+        };
+        let content = match &self.detail {
+            Detail::Overview => self.detail_overview(t),
+            Detail::Commit(_) => self.detail_commit(t, cx),
+            Detail::Pull(number) => self.detail_pull(*number, t, cx),
+            Detail::Issue(number) => self.detail_issue(*number, t, cx),
+        };
+        div()
+            .id("detail-scroll")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(width)
+            .h_full()
+            .overflow_y_scroll()
+            .bg(t.panel_bg)
+            .border_l_1()
+            .border_color(t.border)
+            .child(content)
+            .into_any_element()
+    }
+
+    fn text_block(text: &str, t: &Theme) -> AnyElement {
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(t.text_normal);
+        for line in text.lines() {
+            block = block.child(div().w_full().min_w(px(0.)).min_h(px(18.)).child(
+                if line.is_empty() {
+                    " ".to_string()
+                } else {
+                    line.to_string()
+                },
+            ));
+        }
+        block.into_any_element()
+    }
+
+    fn detail_overview(&self, t: &Theme) -> AnyElement {
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(14.))
+            .overflow_hidden();
+        match &self.info {
+            Loadable::Failed(message) => {
+                panel = panel
+                    .child(
+                        div()
+                            .text_color(t.danger)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.))
+                            .child("Could not open this repository"),
+                    )
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .bg(t.danger.opacity(0.14))
+                            .border_1()
+                            .border_color(t.danger.opacity(0.35))
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(t.text)
+                            .child(message.clone()),
+                    );
+            }
+            Loadable::Ready(info) => {
+                panel = panel
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child(info.full_name.clone()),
+                    )
+                    .when(!info.description.trim().is_empty(), |d| {
+                        d.child(Self::text_block(&info.description, t))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .when_some(info.language.clone(), |d, l| {
+                                d.child(ui::chip(l, t.accent_soft, t.text_accent))
+                            })
+                            .when_some(info.license.clone(), |d, l| {
+                                d.child(ui::chip(l, t.panel_top, t.text_normal))
+                            })
+                            .children(
+                                info.topics
+                                    .iter()
+                                    .map(|topic| ui::chip(topic.clone(), t.panel_top, t.text_secondary)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .bg(t.panel_raised)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .text_size(px(12.))
+                            .text_color(t.text_secondary)
+                            .child(format!(
+                                "★ {}  ·  ⑂ {}  ·  {} open issues",
+                                info.stars, info.forks, info.open_issues
+                            )),
+                    )
+                    .when_some(info.updated_at, |d, ts| {
+                        d.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.text_secondary)
+                                .child(format!("Last push {}", util::format_date(ts))),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .text_color(t.text_disabled)
+                            .child(format!(
+                                "{} branch(es) · {} tag(s) loaded. {}",
+                                self.branches.len(),
+                                self.tags.len(),
+                                if self.provider.has_token() {
+                                    "Authenticated requests."
+                                } else {
+                                    "Anonymous requests: add a token in Settings for higher rate limits and private repositories."
+                                }
+                            )),
+                    );
+            }
+            _ => {
+                panel = panel.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.text_secondary)
+                        .child("Loading repository…"),
+                );
+            }
+        }
+        panel
+            .child(
+                div()
+                    .mt(px(6.))
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(t.text_disabled)
+                    .child("Select a commit, pull request or issue to see its details here."),
+            )
+            .into_any_element()
+    }
+
+    fn file_rows(&self, files: &[FileChange], t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let mut list = div().flex().flex_col();
+        let active_diff_path = self.diff.as_ref().map(|d| d.change.path.as_str());
+        for (ix, change) in files.iter().enumerate() {
+            let color = kind_color(change.kind, t);
+            let picked = change.clone();
+            let active = active_diff_path == Some(change.path.as_str());
+            let hover = t.hover_row;
+            let selected = t.selected_row;
+            list = list.child(
+                div()
+                    .id(("change", ix))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(26.))
+                    .px(px(14.))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .tooltip(ui::tooltip(change.path.clone()))
+                    .when(active, |d| {
+                        d.bg(t.selected_row).child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(px(2.))
+                                .bg(t.accent),
+                        )
+                    })
+                    .when(!active, |d| d.hover(move |s| s.bg(hover)))
+                    .active(move |s| s.bg(selected))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.open_diff(picked.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(14.))
+                            .font_family(mono_font())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(11.))
+                            .text_color(color)
+                            .child(change.kind.letter()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(if active { t.text } else { t.text_normal })
+                            .child(change.path.clone()),
+                    )
+                    .child(if change.binary {
+                        div()
+                            .flex_none()
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(t.text_disabled)
+                            .child("bin")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(4.))
+                            .font_family(mono_font())
+                            .text_size(px(11.))
+                            .when(change.additions > 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(t.success)
+                                        .child(format!("+{}", change.additions)),
+                                )
+                            })
+                            .when(change.deletions > 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(t.danger)
+                                        .child(format!("−{}", change.deletions)),
+                                )
+                            })
+                            .into_any_element()
+                    }),
+            );
+        }
+        list.into_any_element()
+    }
+
+    fn detail_commit(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let shell = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .py(px(14.))
+            .overflow_hidden();
+        match &self.commit_detail {
+            Loadable::Idle => shell
+                .child(ui::empty_state("Select a commit.", t))
+                .into_any_element(),
+            Loadable::Loading => shell
+                .child(ui::empty_state("Loading commit…", t))
+                .into_any_element(),
+            Loadable::Failed(message) => shell
+                .child(
+                    div()
+                        .mx(px(14.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .bg(t.danger.opacity(0.14))
+                        .border_1()
+                        .border_color(t.danger.opacity(0.35))
+                        .text_color(t.danger)
+                        .text_size(px(12.))
+                        .child(message.clone()),
+                )
+                .into_any_element(),
+            Loadable::Ready(detail) => {
+                let commit = &detail.commit;
+                let sha = commit.sha.clone();
+                let url = self.repo.commit_url(&commit.sha);
+                let author = commit.author.display().to_string();
+                let color = ui::author_color(&author, t);
+                let panel_top = t.panel_top;
+                let accent = t.accent;
+                let selected = t.selected_row;
+                let parents: Vec<AnyElement> = commit
+                    .parents
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, parent)| {
+                        let target = parent.clone();
+                        div()
+                            .id(("parent", ix))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(t.panel_raised)
+                            .border_1()
+                            .border_color(t.border)
+                            .cursor_pointer()
+                            .font_family(mono_font())
+                            .text_size(px(11.))
+                            .text_color(t.link)
+                            .tooltip(ui::tooltip(format!("Jump to parent {target}")))
+                            .hover(move |s| s.bg(panel_top).border_color(accent))
+                            .active(move |s| s.bg(selected))
+                            .child(util::short_sha(parent).to_string())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.select_commit(&target, cx);
+                            }))
+                            .into_any_element()
+                    })
+                    .collect();
+                shell
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child(commit.summary().to_string()),
+                    )
+                    .when(!commit.body().is_empty(), |d| {
+                        d.child(div().px(px(14.)).child(Self::text_block(commit.body(), t)))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(14.))
+                            .overflow_hidden()
+                            .child(ui::avatar(commit.author.initials(), color, 24.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text)
+                                            .child(author),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(t.text_secondary)
+                                            .child(util::format_datetime(commit.time) + " UTC"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mx(px(14.))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(5.))
+                            .bg(t.code_bg)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(mono_font())
+                                    .text_size(px(11.))
+                                    .text_color(t.text_secondary)
+                                    .child(commit.sha.clone()),
+                            ),
+                    )
+                    .when(!parents.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(14.))
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child("Parents")
+                                .children(parents),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .px(px(14.))
+                            .child(
+                                ui::button("commit-copy", "Copy SHA", t)
+                                    .tooltip(ui::tooltip("Copy full commit SHA"))
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, _window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                sha.clone(),
+                                            ));
+                                            this.show_toast("Commit SHA copied", false, cx);
+                                        },
+                                    )),
+                            )
+                            .child(self.open_in_browser_button(
+                                "commit-browser",
+                                "Open in browser",
+                                "Open this commit in the browser",
+                                url,
+                                t,
+                                cx,
+                            )),
+                    )
+                    .child(ui::separator_h(t))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(14.))
+                            .text_size(px(12.))
+                            .text_color(t.text_secondary)
+                            .child(format!("{} file(s) changed", detail.files.len()))
+                            .child(
+                                div()
+                                    .font_family(mono_font())
+                                    .text_size(px(11.))
+                                    .text_color(t.success)
+                                    .child(format!("+{}", detail.additions)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font())
+                                    .text_size(px(11.))
+                                    .text_color(t.danger)
+                                    .child(format!("−{}", detail.deletions)),
+                            )
+                            .when(detail.truncated, |d| {
+                                d.child(ui::chip("truncated", t.warning.opacity(0.2), t.warning))
+                            }),
+                    )
+                    .child(self.file_rows(&detail.files, t, cx))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn detail_pull(&self, number: u64, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let shell = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .py(px(14.))
+            .overflow_hidden();
+        let Some(pr) = self.pulls.items.iter().find(|p| p.number == number) else {
+            return shell
+                .child(ui::empty_state("Select an item.", t))
+                .into_any_element();
+        };
+        let url = self.repo.pull_url(number);
+        shell
+            .child(
+                div()
+                    .px(px(14.))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child(format!("#{number} {}", pr.title)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .child(ui::chip(
+                        pr.state.label(),
+                        state_color(pr.state, t).opacity(0.25),
+                        state_color(pr.state, t),
+                    ))
+                    .when(pr.draft, |d| {
+                        d.child(ui::chip("Draft", t.panel_top, t.text_secondary))
+                    })
+                    .children(
+                        pr.labels
+                            .iter()
+                            .map(|l| ui::chip(l.name.clone(), t.panel_top, t.text_normal)),
+                    ),
+            )
+            .child(
+                div()
+                    .mx(px(14.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(t.panel_raised)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(11.))
+                    .text_color(t.text_secondary)
+                    .child(
+                        div()
+                            .font_family(mono_font())
+                            .text_color(t.text)
+                            .child(pr.source_branch.clone()),
+                    )
+                    .child("→")
+                    .child(
+                        div()
+                            .font_family(mono_font())
+                            .text_color(t.text)
+                            .child(pr.target_branch.clone()),
+                    )
+                    .child(format!("· by {}", pr.author.display())),
+            )
+            .when(!pr.body.trim().is_empty(), |d| {
+                d.child(div().px(px(14.)).child(Self::text_block(&pr.body, t)))
+            })
+            .child(div().px(px(14.)).child(self.open_in_browser_button(
+                "pull-browser",
+                "Open in browser",
+                "Open this item in the browser",
+                url,
+                t,
+                cx,
+            )))
+            .child(ui::separator_h(t))
+            .child(match &self.pull_files {
+                Loadable::Loading => {
+                    ui::empty_state("Loading changed files…", t).into_any_element()
+                }
+                Loadable::Failed(message) => div()
+                    .mx(px(14.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(t.danger.opacity(0.14))
+                    .border_1()
+                    .border_color(t.danger.opacity(0.35))
+                    .text_color(t.danger)
+                    .text_size(px(12.))
+                    .child(message.clone())
+                    .into_any_element(),
+                Loadable::Ready(files) => div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .pb(px(6.))
+                            .text_size(px(12.))
+                            .text_color(t.text_secondary)
+                            .child(format!("{} file(s) changed", files.len())),
+                    )
+                    .child(self.file_rows(files, t, cx))
+                    .into_any_element(),
+                Loadable::Idle => div().into_any_element(),
+            })
+            .into_any_element()
+    }
+
+    fn detail_issue(&self, number: u64, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let shell = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .py(px(14.))
+            .overflow_hidden();
+        let Some(issue) = self.issues.items.iter().find(|i| i.number == number) else {
+            return shell
+                .child(ui::empty_state("Select an item.", t))
+                .into_any_element();
+        };
+        let url = self.repo.issue_url(number);
+        shell
+            .child(
+                div()
+                    .px(px(14.))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child(format!("#{number} {}", issue.title)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .child(ui::chip(
+                        issue.state.label(),
+                        state_color(issue.state, t).opacity(0.25),
+                        state_color(issue.state, t),
+                    ))
+                    .children(
+                        issue
+                            .labels
+                            .iter()
+                            .map(|l| ui::chip(l.name.clone(), t.panel_top, t.text_normal)),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(14.))
+                    .text_size(px(11.))
+                    .text_color(t.text_secondary)
+                    .child(format!(
+                        "by {} · opened {} · {} comment(s)",
+                        issue.author.display(),
+                        util::format_date(issue.created_at),
+                        issue.comments
+                    )),
+            )
+            .when(!issue.body.trim().is_empty(), |d| {
+                d.child(div().px(px(14.)).child(Self::text_block(&issue.body, t)))
+            })
+            .child(div().px(px(14.)).child(self.open_in_browser_button(
+                "issue-browser",
+                "Open in browser",
+                "Open this issue in the browser",
+                url,
+                t,
+                cx,
+            )))
+            .into_any_element()
+    }
+
+    // ---- quick finder overlay ----------------------------------------------------------------------------
+
+    fn render_finder(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let results = self.finder_results(cx, 24);
+        let mut list = div()
+            .id("finder-list")
+            .flex()
+            .flex_col()
+            .max_h(px(340.))
+            .overflow_y_scroll();
+        if results.is_empty() && !matches!(self.tree, Loadable::Loading) {
+            list = list.child(
+                div()
+                    .py(px(24.))
+                    .text_center()
+                    .text_size(px(12.))
+                    .text_color(t.text_secondary)
+                    .child("No matching files."),
+            );
+        }
+        for (ix, path) in results.iter().enumerate() {
+            let picked = path.clone();
+            let selected = ix == self.finder_selected;
+            let name = path.rsplit('/').next().unwrap_or(path).to_string();
+            let dir = path[..path.len() - name.len()]
+                .trim_end_matches('/')
+                .to_string();
+            let hover = t.hover_row;
+            let active_bg = t.selected_row;
+            list = list.child(
+                div()
+                    .id(("finder-item", ix))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(28.))
+                    .px(px(12.))
+                    .rounded(px(5.))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.bg(t.selected_row).child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(px(2.))
+                                .bg(t.accent),
+                        )
+                    })
+                    .when(!selected, |d| d.hover(move |s| s.bg(hover)))
+                    .active(move |s| s.bg(active_bg))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.close_finder(window, cx);
+                        this.tab = MainTab::Files;
+                        this.reveal_path(&picked, cx);
+                        this.open_file(&picked, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(260.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(if selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(t.text)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(t.text_secondary)
+                            .child(dir),
+                    ),
+            );
+        }
+        let status = match &self.tree {
+            Loadable::Loading => Some("Indexing files…".to_string()),
+            Loadable::Failed(message) => Some(message.clone()),
+            Loadable::Ready(tree) if tree.truncated => {
+                Some("The provider truncated the file list: results may be incomplete.".to_string())
+            }
+            _ => None,
+        };
+        div()
+            .id("finder-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .justify_center()
+            .items_start()
+            .p(px(24.))
+            .pt(px(64.))
+            .bg(t.overlay)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_finder(window, cx)),
+            )
+            .child(
+                div()
+                    .id("finder-box")
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .w_full()
+                    .max_w(px(600.))
+                    .max_h_full()
+                    .overflow_hidden()
+                    .p(px(10.))
+                    .rounded(px(10.))
+                    .bg(t.panel_raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.finder_input.clone())
+                    .when_some(status, |d, message| {
+                        d.child(
+                            div()
+                                .px(px(6.))
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .child(message),
+                        )
+                    })
+                    .child(list)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(6.))
+                            .px(px(4.))
+                            .border_t_1()
+                            .border_color(t.border_subtle)
+                            .text_size(px(11.))
+                            .text_color(t.text_disabled)
+                            .child("↑↓ navigate  ·  ↵ open  ·  Esc close"),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for RepoView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *cx.global::<Theme>();
+        let banner = self.error_banner();
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .when(self.left_panel_open, |d| d.child(self.render_left(&t, cx)))
+            .child(self.render_center(&t, window, cx))
+            .when(self.right_panel_open, |d| {
+                d.child(self.render_right(&t, window, cx))
+            });
+        div()
+            .id("repo-view")
+            .key_context("RepoView")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if this.finder_open {
+                    match key {
+                        "down" => this.finder_move(1, cx),
+                        "up" => this.finder_move(-1, cx),
+                        "escape" => this.close_finder(window, cx),
+                        _ => {}
+                    }
+                    return;
+                }
+                if key == "escape" && this.diff.is_some() {
+                    this.close_diff(cx);
+                    return;
+                }
+                if this.tab == MainTab::Graph && this.diff.is_none() {
+                    match key {
+                        "down" => this.move_selection(1, cx),
+                        "up" => this.move_selection(-1, cx),
+                        _ => {}
+                    }
+                }
+            }))
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(t.app_bg)
+            .text_color(t.text_normal)
+            .text_size(px(13.))
+            .child(self.render_header(&t, cx))
+            .when_some(banner, |d, message| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .bg(t.danger.opacity(0.2))
+                        .border_b_1()
+                        .border_color(t.danger.opacity(0.35))
+                        .overflow_hidden()
+                        .text_color(t.text)
+                        .text_size(px(12.))
+                        .child(div().min_w(px(0.)).truncate().child(message)),
+                )
+            })
+            .child(body)
+            .when(self.finder_open, |d| d.child(self.render_finder(&t, cx)))
+            .when_some(self.toast.clone(), |d, (_, message, is_error)| {
+                let accent = if is_error { t.danger } else { t.success };
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(16.))
+                        .right(px(16.))
+                        .child(ui::toast(message, accent, &t)),
+                )
+            })
+    }
+}

@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = ["crates/atlas-core", "crates/atlas-app", "crates/atlas-tools"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.100"
+authors = ["Repo Atlas contributors"]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+semver = "1.0"
+log = "0.4"
+
+# GPUI comes straight from the Zed repository, pinned to the stable release tag v1.31.0
+# (https://github.com/zed-industries/zed/tree/main/crates/gpui). Bump REV together with
+# the `[patch.crates-io]` block below (copy it from the same tag's root Cargo.toml) and with
+# `rust-toolchain.toml`. See docs/GPUI.md.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d62d34e7670e83f6972ce583a54530bab66e8d9e", default-features = false }
+
+[patch.crates-io]
+# Same override Zed applies at this tag: keeps the waker-identity fix gpui's scheduler relies on.
+async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

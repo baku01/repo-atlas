@@ -1,0 +1,142 @@
+name: release
+
+# Every push to main updates (or creates) a "release PR" from Conventional Commits.
+# Merging that PR creates the tag + GitHub Release; the jobs below then build, sign and
+# publish the macOS and Windows archives that the in-app updater downloads.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.rp.outputs.release_created }}
+      tag_name: ${{ steps.rp.outputs.tag_name }}
+      version: ${{ steps.rp.outputs.version }}
+    steps:
+      - id: rp
+        uses: googleapis/release-please-action@v5
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  # Builds the signing tool and derives the public key that gets compiled into the app.
+  prepare:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      pubkey: ${{ steps.key.outputs.pubkey }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p atlas-tools
+      - id: key
+        env:
+          ATLAS_SIGNING_KEY: ${{ secrets.ATLAS_SIGNING_KEY }}
+        run: |
+          if [ -n "$ATLAS_SIGNING_KEY" ]; then
+            echo "pubkey=$(./target/release/atlas-sign public)" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ATLAS_SIGNING_KEY is not set: releases are published WITHOUT an Ed25519 signature (SHA-256 only)."
+            echo "pubkey=" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: atlas-sign
+          path: target/release/atlas-sign
+          if-no-files-found: error
+
+  build:
+    name: build (${{ matrix.platform }}-${{ matrix.arch }})
+    needs: [release-please, prepare]
+    if: needs.release-please.outputs.release_created == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, platform: macos, arch: aarch64, target: aarch64-apple-darwin, features: "--features runtime-shaders" }
+          - { os: macos-15, platform: macos, arch: x86_64, target: x86_64-apple-darwin, features: "--features runtime-shaders" }
+          - { os: windows-latest, platform: windows, arch: x86_64, target: x86_64-pc-windows-msvc, features: "" }
+    runs-on: ${{ matrix.os }}
+    env:
+      ATLAS_UPDATE_REPO: ${{ github.repository }}
+      ATLAS_UPDATE_PUBKEY: ${{ needs.prepare.outputs.pubkey }}
+      VERSION: ${{ needs.release-please.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+      - name: Install toolchain
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release -p atlas-app --target ${{ matrix.target }} ${{ matrix.features }}
+      - name: Package (macOS)
+        if: matrix.platform == 'macos'
+        run: ./scripts/package-macos.sh "${{ matrix.target }}" "$VERSION" "${{ matrix.arch }}"
+      - name: Package (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Target "${{ matrix.target }}" -Version "$env:VERSION" -Arch "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [release-please, prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: atlas-sign
+          path: tools
+      - name: Checksums and signature
+        working-directory: dist
+        env:
+          ATLAS_SIGNING_KEY: ${{ secrets.ATLAS_SIGNING_KEY }}
+          PUBKEY: ${{ needs.prepare.outputs.pubkey }}
+        run: |
+          set -euo pipefail
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if [ -n "${ATLAS_SIGNING_KEY}" ]; then
+            chmod +x ../tools/atlas-sign
+            ../tools/atlas-sign sign SHA256SUMS.txt
+            ../tools/atlas-sign verify SHA256SUMS.txt SHA256SUMS.txt.sig "$PUBKEY"
+          fi
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.release-please.outputs.tag_name }}
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig
+          fail_on_unmatched_files: false

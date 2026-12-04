@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- GitHub dark obsidian-slate surface -->
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#24292f"/>
+      <stop offset="52%" stop-color="#161b22"/>
+      <stop offset="100%" stop-color="#0d1117"/>
+    </linearGradient>
+    <!-- Crisp subtle glass rim bevel -->
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.24"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.11"/>
+    </linearGradient>
+    <!-- Subtle inner architectural contour -->
+    <linearGradient id="innerFrame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.03"/>
+    </linearGradient>
+    <!-- Soft GitHub blue-violet radial glow -->
+    <radialGradient id="coreGlow" cx="50%" cy="46%" r="46%">
+      <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#8b5cf6" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Crisp satin pure-white mark fill -->
+    <linearGradient id="markWhite" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="80%" stop-color="#f0f6fc"/>
+      <stop offset="100%" stop-color="#dce5f0"/>
+    </linearGradient>
+    <!-- Subtle orbital accent ring (Repo Atlas blue-violet) -->
+    <linearGradient id="orbitRing" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#a371f7" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#388bfd" stop-opacity="0.50"/>
+    </linearGradient>
+    <!-- Standard Apple macOS icon grid drop shadow -->
+    <filter id="tileShadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000000" flood-opacity="0.38"/>
+    </filter>
+    <!-- Subtle lift shadow under the white mark -->
+    <filter id="markShadow" x="-10%" y="-10%" width="120%" height="124%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000000" flood-opacity="0.42"/>
+    </filter>
+  </defs>
+
+  <!-- Exact Apple macOS icon template bounds: 824x824 at (100,100), rx=185 -->
+  <g filter="url(#tileShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  </g>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#coreGlow)"/>
+  <!-- Outer precision rim -->
+  <rect x="103" y="103" width="818" height="818" rx="182" fill="none" stroke="url(#rim)" stroke-width="5"/>
+  <!-- Recessed inner contour -->
+  <rect x="132" y="132" width="760" height="760" rx="154" fill="none" stroke="url(#innerFrame)" stroke-width="3"/>
+
+  <!-- Subtle luminous orbital halo framing the emblem -->
+  <circle cx="512" cy="512" r="326" fill="none" stroke="url(#orbitRing)" stroke-width="5"/>
+
+  <!-- Pure, crisp GitHub-style circular silhouette mark (centered at 512,512) -->
+  <g filter="url(#markShadow)" transform="translate(512 512) scale(1.03) translate(-512 -508)">
+    <path fill="url(#markWhite)" fill-rule="evenodd" clip-rule="evenodd" d="
+      M 512 224
+      C 350.7 224 220 354.7 220 516
+      C 220 645.1 303.7 754.5 419.8 793.2
+      C 434.4 795.9 439.8 786.9 439.8 779.1
+      C 439.8 772.1 439.5 748.9 439.4 724.4
+      C 358.1 742.1 341.0 689.9 341.0 689.9
+      C 327.7 656.1 308.6 647.2 308.6 647.2
+      C 282.1 629.1 310.6 629.5 310.6 629.5
+      C 339.9 631.6 355.3 659.6 355.3 659.6
+      C 381.3 704.1 423.5 691.3 440.1 683.8
+      C 442.7 665.0 450.3 652.1 458.6 644.8
+      C 393.7 637.4 325.5 612.3 325.5 500.4
+      C 325.5 468.5 336.9 442.4 355.6 422.0
+      C 352.6 414.6 342.5 384.8 358.5 344.5
+      C 358.5 344.5 383.0 336.6 438.8 374.4
+      C 462.1 367.9 487.1 364.7 512.0 364.6
+      C 536.9 364.7 561.9 367.9 585.2 374.4
+      C 641.0 336.6 665.5 344.5 665.5 344.5
+      C 681.5 384.8 671.4 414.6 668.4 422.0
+      C 687.1 442.4 698.5 468.5 698.5 500.4
+      C 698.5 612.6 630.2 637.3 565.1 644.6
+      C 575.6 653.6 584.9 671.4 584.9 698.6
+      C 584.9 737.6 584.5 769.1 584.5 779.1
+      C 584.5 786.9 589.8 796.1 604.6 793.2
+      C 720.4 754.4 804.0 645.0 804.0 516.0
+      C 804.0 354.7 673.3 224.0 512.0 224.0
+      Z
+    "/>
+  </g>
+</svg>

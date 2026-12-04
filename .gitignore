@@ -1,0 +1,8 @@
+/target
+/dist
+.DS_Store
+*.part
+
+# Private research notes (not published)
+/docs/analysis/
+/docs/FEATURE-MAP.md

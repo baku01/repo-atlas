@@ -1,0 +1,20 @@
+[package]
+name = "atlas-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Provider-agnostic engine for Repo Atlas: remote repository access, commit graph, diff, search and self-update."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+semver.workspace = true
+log.workspace = true
+ureq = "2.12"
+sha2 = "0.10"
+ed25519-dalek = "2.2"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
+two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
