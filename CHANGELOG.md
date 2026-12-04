@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/baku01/repo-atlas/compare/v0.1.4...v0.1.5) (2026-12-04)
+
+
+### Features
+
+* choose the interface and code fonts in Settings ([a814855](https://github.com/baku01/repo-atlas/commit/a81485572d177704e43770941779f2b60d8436ee))
+
 ## [0.1.4](https://github.com/baku01/repo-atlas/compare/v0.1.3...v0.1.4) (2026-12-04)
 
 
