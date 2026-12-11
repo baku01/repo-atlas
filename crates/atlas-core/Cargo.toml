@@ -12,7 +12,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 semver.workspace = true
 log.workspace = true
-ureq = "2.12"
+ureq = "3.6"
 sha2 = "0.10"
 ed25519-dalek = "3.0"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
